@@ -126,13 +126,16 @@ async fn bolt_auth_failure_is_logged_with_source_ip() {
     let refused = boltr::client::BoltSession::connect_basic(bolt_addr, "mallory", "guess").await;
     assert!(refused.is_err(), "wrong credentials are refused");
 
+    // Exactly one event: boltr and the validator both seeing the refusal
+    // must not audit it twice.
     let lines = audit_lines(&audit_path, &state);
-    let event = lines
+    let events: Vec<&Value> = lines
         .iter()
-        .find(|l| l["event"] == "auth_failure" && l["transport"] == "bolt")
-        .unwrap_or_else(|| panic!("a Bolt auth_failure event: {lines:?}"));
-    assert_eq!(event["source_ip"], "127.0.0.1", "{event}");
-    assert_eq!(event["detail"], "invalid credentials");
+        .filter(|l| l["event"] == "auth_failure" && l["transport"] == "bolt")
+        .collect();
+    assert_eq!(events.len(), 1, "one Bolt auth_failure event: {lines:?}");
+    assert_eq!(events[0]["source_ip"], "127.0.0.1", "{}", events[0]);
+    assert_eq!(events[0]["detail"], "invalid credentials");
 }
 
 #[tokio::test]
