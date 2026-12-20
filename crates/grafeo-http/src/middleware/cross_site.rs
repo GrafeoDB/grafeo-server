@@ -13,10 +13,12 @@
 //!
 //! 1. `Sec-Fetch-Site: same-origin` or `none` (typed in the address bar)
 //!    passes only when the `Host` is a trusted name for this server
-//!    (`--trusted-hosts`, the `--host` value and loopback by default). The
-//!    browser sets the header and a page can't, but a DNS-rebinding page
-//!    sends `same-origin` with its own name in `Host`, so the header alone
-//!    is not enough.
+//!    (`--trusted-hosts`, the `--host` value and loopback by default), and
+//!    so is the host of the `Origin` when one is sent, unless that origin is
+//!    listed. The browser sets the header and a page can't, but a
+//!    DNS-rebinding page sends `same-origin` with its own name in `Host`, so
+//!    the header alone is not enough; behind a proxy that rewrites `Host` to
+//!    a trusted name, the page's own name is still in `Origin`.
 //! 2. Any other `Sec-Fetch-Site` (`same-site`, `cross-site`) passes only for
 //!    an `Origin` listed in `--cors-origins` (or `*`).
 //! 3. Without `Sec-Fetch-Site` (older browsers), an `Origin` passes when it
@@ -262,10 +264,14 @@ fn check(
                 && explicit_credentials(headers))
     });
     // This server's own page under the request's Host. Where the host rule
-    // applies, that Host must be one this server answers on: a DNS-rebinding
-    // page names its own host.
+    // applies, that Host must be one this server answers on (a DNS-rebinding
+    // page names its own host), and so must the page's Origin, unless it is
+    // listed: a proxy that rewrites Host to a trusted name leaves the page's
+    // own name in Origin.
     let own_page = || {
-        if !host_rule || host.is_some_and(|h| host_is_answered(h, trusted_hosts)) {
+        let answered = |h: Option<&str>| h.is_some_and(|h| host_is_answered(h, trusted_hosts));
+        let origin_answered = origin.is_none_or(|o| listed || answered(origin_authority(o)));
+        if !host_rule || (answered(host) && origin_answered) {
             Ok(())
         } else {
             Err(Refusal::UntrustedHost)
@@ -343,6 +349,15 @@ fn host_is_trusted(host: &str, trusted_hosts: &[String]) -> bool {
     trusted_hosts
         .iter()
         .any(|t| host_part(t).to_ascii_lowercase() == host)
+}
+
+/// The authority of `origin` (`scheme://host[:port]`); none for `null` and
+/// other opaque origins.
+fn origin_authority(origin: &str) -> Option<&str> {
+    origin
+        .split_once("://")
+        .map(|(_, authority)| authority)
+        .filter(|authority| !authority.is_empty())
 }
 
 /// Whether `origin` (`scheme://host[:port]`) names the authority in `Host`
@@ -551,7 +566,7 @@ mod tests {
             &headers(&[
                 host,
                 ("sec-fetch-site", "same-origin"),
-                ("origin", "https://proxy.example")
+                ("origin", "http://localhost:7474")
             ]),
             none,
             &trusted,
@@ -757,6 +772,81 @@ mod tests {
             http,
             true
         ));
+    }
+
+    /// Behind a proxy that rewrites `Host` to a trusted name, a DNS-rebinding
+    /// page's own name is still in its `Origin`: where the host rule applies,
+    /// that host must be trusted too (or the origin listed).
+    #[test]
+    fn the_origin_of_a_page_behind_a_host_rewriting_proxy_must_be_trusted() {
+        let rewritten = ("host", "localhost:7474");
+        let trusted = crate::state::default_trusted_hosts();
+        let with_public = [trusted.clone(), vec!["graph.example.org".to_string()]].concat();
+        let listed = ["https://graph.example.org".to_string()];
+        for fetch_site in [Some("same-origin"), Some("none"), None] {
+            let page = |origin: &'static str| {
+                let mut pairs = vec![rewritten, ("origin", origin)];
+                pairs.extend(fetch_site.map(|site| ("sec-fetch-site", site)));
+                headers(&pairs)
+            };
+            let rule = |h: &HeaderMap, trusted: &[String], allowed: &[String], basic: bool| {
+                check(
+                    h,
+                    h.get(HOST).and_then(|v| v.to_str().ok()),
+                    allowed,
+                    trusted,
+                    "https",
+                    basic,
+                    host_rule_applies(basic, basic, h),
+                )
+            };
+            for basic in [false, true] {
+                let h = page("https://graph.example.org");
+                // Without fetch metadata the Origin names another host than
+                // Host, which only a listed origin passes.
+                let refusal = if fetch_site.is_some() {
+                    Refusal::UntrustedHost
+                } else {
+                    Refusal::CrossSite
+                };
+                assert_eq!(
+                    rule(&h, &trusted, &[], basic),
+                    Err(refusal),
+                    "{fetch_site:?}"
+                );
+                assert_eq!(rule(&h, &trusted, &listed, basic), Ok(()), "{fetch_site:?}");
+                if fetch_site.is_some() {
+                    assert_eq!(rule(&h, &with_public, &[], basic), Ok(()), "{fetch_site:?}");
+                    // An IP address is never a rebinding name; an opaque
+                    // origin names no host at all.
+                    assert_eq!(
+                        rule(&page("https://10.0.0.5"), &trusted, &[], basic),
+                        Ok(())
+                    );
+                    assert_eq!(
+                        rule(&page("null"), &trusted, &[], basic),
+                        Err(Refusal::UntrustedHost)
+                    );
+                }
+            }
+            // A token-only server has no host rule: a page can't make a token up.
+            let h = page("https://graph.example.org");
+            if fetch_site.is_some() {
+                let token_only = host_rule_applies(true, false, &h);
+                assert_eq!(
+                    check(
+                        &h,
+                        Some("localhost:7474"),
+                        &[],
+                        &trusted,
+                        "https",
+                        true,
+                        token_only
+                    ),
+                    Ok(())
+                );
+            }
+        }
     }
 
     #[test]

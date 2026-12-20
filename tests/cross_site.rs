@@ -198,21 +198,25 @@ async fn same_origin_and_non_browser_requests_pass() {
 }
 
 #[tokio::test]
-async fn studio_behind_a_host_rewriting_proxy_passes_on_fetch_metadata() {
-    // A proxy may rewrite Host, so Origin no longer matches it; the browser's
-    // Sec-Fetch-Site still says same-origin.
+async fn studio_behind_a_host_rewriting_proxy_writes_when_its_public_name_is_trusted() {
+    // A proxy may rewrite Host to a trusted name (here loopback), so Origin
+    // no longer matches it; the browser's Sec-Fetch-Site still says
+    // same-origin. A DNS-rebinding page sends the same, under its own name
+    // in Origin, so that name must be trusted too.
+    let behind_proxy = [
+        ("origin", "https://graph.example.org"),
+        ("sec-fetch-site", "same-origin"),
+    ];
     let base = spawn_default().await;
-    let (status, body) = send(
-        &base,
-        Method::POST,
-        "/query",
-        &[
-            ("origin", "https://graph.example.org"),
-            ("sec-fetch-site", "same-origin"),
-        ],
-    )
-    .await;
-    assert!(!is_cross_site_refusal(status, &body), "{status} {body}");
+    let (status, body) = send(&base, Method::POST, "/query", &behind_proxy).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "untrusted_host", "{body}");
+
+    let state = grafeo_server::AppState::new_in_memory(300)
+        .with_trusted_hosts(vec!["graph.example.org".into()], "http");
+    let base = serve(state).await;
+    let (status, body) = send(&base, Method::POST, "/query", &behind_proxy).await;
+    assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
 }
 
 #[tokio::test]

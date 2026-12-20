@@ -160,10 +160,11 @@ pub struct Config {
     /// loopback and `--host`. A server without credentials answers only these
     /// names and IP addresses, and a Basic-auth server offers its login and
     /// takes writes from browser pages only on them, so a DNS-rebinding page
-    /// gets neither a login prompt nor a write under its own name.
+    /// gets neither a login prompt nor a write under its own name; a browser
+    /// page's write also needs the host in its `Origin` here.
     /// Add every name clients use: a service or container name, a LAN host
-    /// name, or the name a proxy puts in `Host` (the public name when it keeps
-    /// `Host`, the upstream name when it rewrites it).
+    /// name, and behind a proxy the public name browsers open, plus the
+    /// upstream name when the proxy rewrites `Host`.
     #[arg(long, env = "GRAFEO_TRUSTED_HOSTS", value_delimiter = ',')]
     pub trusted_hosts: Vec<String>,
 
