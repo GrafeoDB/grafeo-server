@@ -4,7 +4,7 @@ All notable changes to grafeo-server, the Grafeo graph database server (HTTP, GW
 
 ## [0.6.4] - Unreleased
 
-Points release: on grafeo 0.6.4, points travel over HTTP, GWP and Bolt, a TIMESTAMP reads as a date and time on every protocol, and HTTP query responses list the statement's warnings. HTTP query parameters are now plain JSON with grafeo's tags, so a client that sent the engine's serde form (`{"Int64": 30}`) sends `30`; HTTP results write every value as grafeo's bindings do, so a client that read the TIMESTAMP text, `$datetime`, byte arrays, `{nodes, edges}` paths, the counters' `$value` or a SPARQL term as a plain value reads the tags listed under Changed. Queries that grafeo 0.6.4 refuses or answers differently are listed in its changelog.
+Points release: on grafeo 0.6.4, points travel over HTTP, GWP and Bolt, a TIMESTAMP reads as a date and time on every protocol, and HTTP query responses list the statement's warnings. HTTP query parameters are now plain JSON with grafeo's tags, so a client that sent the engine's serde form (`{"Int64": 30}`) sends `30`; HTTP results write every value as grafeo's bindings do, so a client that read the TIMESTAMP text, `$datetime`, byte arrays, `{nodes, edges}` paths, the counters' `$value` or a SPARQL term as a plain value reads the tags listed under Changed. Queries that grafeo 0.6.4 refuses or answers differently are listed in its changelog, and a Studio behind a proxy that rewrites `Host` needs its public name in `--trusted-hosts` (see Security).
 
 ### Added
 
@@ -29,7 +29,12 @@ Requests that ran on 0.6.3 and now fail or answer differently.
 
 - **A TIMESTAMP reads as a date and time on every protocol**: HTTP sends `{"$timestamp_us": <integer>}`, the microseconds since the epoch as grafeo's bindings send it, and GWP and Bolt send their `LocalDateTime`, which each also takes as a parameter. All three sent Rust's debug text (`Timestamp(1705314600000000μs)`), which no client could read.
 - **The server stops cleanly on SIGTERM**: `docker stop` and Kubernetes send SIGTERM, which the server ignored as a container's PID 1, so each stop waited out the grace period and ended in a kill, with WAL recovery at the next start. It now shuts down as on Ctrl+C, and a TLS server also closes its open HTTP transactions first, as a plain one does.
-- **A search error keeps its status**: `/search/vector`, `/search/text` and `/search/hybrid` answered every engine error with a 400; an engine error now answers as it does for a query (503 on a database that is being restored, 500 for an internal error).
+- **A search error keeps its status**: `/search/vector`, `/search/text` and `/search/hybrid` answered every engine error with a 400, and GWP's search calls every error with `NOT_FOUND`; an engine error now answers as it does for a query (503 on a database that is being restored, 500 for an internal error), and over GWP with the matching gRPC status (`UNAVAILABLE`, `INTERNAL`, `INVALID_ARGUMENT`).
+
+### Security
+
+- **A browser page's write needs a trusted `Origin` host**: where a write or WebSocket from the server's own page needs a trusted `Host` (a server without credentials, or a Basic login), the host in its `Origin` must be trusted too (loopback, `--host`, an IP address or a `--trusted-hosts` name), unless `--cors-origins` lists the origin. Behind a proxy that rewrites `Host` to a trusted name, add the public name to `--trusted-hosts`; such a proxy let a DNS-rebinding page write under its own name.
+- **A server without credentials refuses a request that names no host**: an HTTP/1.0 request with neither `Host` nor an authority gets 403 `untrusted_host` (`/health` and `/ready` aside), and the Studio's pages answer only on trusted names, as the API does. Both were answered under any name.
 
 ### Dependencies
 
