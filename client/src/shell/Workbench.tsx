@@ -13,12 +13,14 @@ import {
   ResultsTable,
   Select,
   SelectionBar,
+  SelectionTable,
   StateNote,
   TextInput,
   ViewSwitch,
   locationOf,
   type LayoutName,
   type QueryResult,
+  type Selection,
 } from "@grafeo-db/ui";
 import { useServer } from "../context/ServerContext";
 import { useWorkbench } from "../context/WorkbenchContext";
@@ -174,9 +176,12 @@ export function InspectorArea({ explorer }: { explorer: Explorer }) {
   return <Inspector {...inspector} result={wb.running ? null : inspector.result} refused={wb.refused} />;
 }
 
+/** The result's rows, or with two or more nodes selected the selection table, until Show results. */
 export function ResultsArea({ explorer }: { explorer: Explorer }) {
   const wb = useWorkbench();
-  const { ws } = explorer;
+  const { ws, querySelection } = explorer;
+  // The selection whose table gave way to the results: a new selection lists again
+  const [resultsFor, setResultsFor] = useState<Selection | null>(null);
   if (wb.running) return <StateNote kind="running" />;
   if (wb.refused) return <StateNote kind={wb.refused} />;
   if (wb.error) return <StateNote kind="error" message={wb.error} />;
@@ -190,6 +195,19 @@ export function ResultsArea({ explorer }: { explorer: Explorer }) {
       hidden={wb.mainView === "table"}
       json={serverJson(wb.result, wb.rawRows)}
       onSelect={ws.select}
+      view={
+        ws.selection.nodes.length >= 2 && resultsFor !== ws.selection
+          ? {
+              title: "Selection",
+              actions: (
+                <Button size="sm" variant="ghost" onClick={() => setResultsFor(ws.selection)}>
+                  Show results
+                </Button>
+              ),
+              content: <SelectionTable workingSet={ws} onQuerySelection={querySelection} />,
+            }
+          : undefined
+      }
     />
   );
 }
