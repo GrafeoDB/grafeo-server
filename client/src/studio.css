@@ -489,98 +489,35 @@ body {
 
 /* ---------- Dialog fields ---------- */
 
-.st-fields {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.st-field-label {
-  font-size: 12.5px;
-  font-weight: 500;
-}
-
-.st-checks {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 14px;
-  margin-top: 4px;
-}
-
-.st-check {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  font: 400 12px/1.4 var(--gu-font-mono);
-  font-variant-ligatures: none;
-}
-
-.st-check input {
-  margin: 0;
-  accent-color: var(--gu-primary);
-}
-
 .st-error {
   margin: 0;
   color: var(--gu-status-error);
   font-size: 12.5px;
 }
 
-/* "More options": a disclosure under the one required field */
+/* "More options": a fold under the one required field */
 .st-more {
-  border-top: 1px solid var(--gu-border);
   padding-top: 10px;
+  border-top: 1px solid var(--gu-border);
 }
 
-.st-more > summary {
-  color: var(--gu-foreground);
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
+.st-more-body {
+  gap: 16px;
+  padding-top: 8px;
 }
 
-.st-more > summary:focus-visible {
-  outline: var(--gu-focus-width) solid var(--gu-ring);
-  outline-offset: var(--gu-focus-offset);
+/* A section's name, then its tier, on one row per section */
+.st-tiers {
+  display: grid;
+  gap: 6px;
 }
 
-.st-group {
-  margin: 12px 0 0;
-  padding: 0;
-  border: 0;
-}
-
-.st-group > legend {
-  padding: 0;
-  margin-bottom: 8px;
-  color: var(--gu-muted-foreground);
-  font: 500 11px/1.4 var(--gu-font-mono);
-  font-variant-ligatures: none;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
-.st-group .st-fields {
-  gap: 10px;
-}
-
-.st-inline {
-  display: flex;
-  gap: 8px;
+.st-tiers .gu-select {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 160px;
   align-items: center;
-  font-size: 12.5px;
 }
 
-.st-inline input[type="checkbox"] {
-  margin: 0;
-  accent-color: var(--gu-primary);
-}
-
-.st-tier-label {
-  flex: 0 0 120px;
-  font-size: 12px;
-}
-
-select.gu-input {
-  font-family: var(--gu-font-ui);
+.st-tiers .gu-select-trigger {
+  justify-content: space-between;
 }
