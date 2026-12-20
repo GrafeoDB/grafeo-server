@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   Button,
   CopyResults,
@@ -12,6 +12,8 @@ import {
   QueryParameters,
   ResultsPanel,
   ResultsTable,
+  RUN_LABEL,
+  RUNNING_LABEL,
   Select,
   SelectionBar,
   SelectionTable,
@@ -25,30 +27,92 @@ import {
 } from "@grafeo-db/ui";
 import { useServer } from "../context/ServerContext";
 import { useWorkbench } from "../context/WorkbenchContext";
-import type { Explorer } from "./explorer";
+import { useStudioPhone, type Explorer } from "./explorer";
 
-/** The editor, with Ctrl+Up and Ctrl+Down stepping through the history, and the query's parameters under it. */
+/** "2 parameters", or nothing without any. */
+function parametersText(n: number): string {
+  return n === 0 ? "" : `${n} ${n === 1 ? "parameter" : "parameters"}`;
+}
+
+/**
+ * The editor, with Ctrl+Up and Ctrl+Down stepping through the history, and the query's parameters under it. On a phone
+ * a run folds both to one line, the query's start and Run, so the graph gets the screen; the line opens them again.
+ */
 export function EditorArea() {
   const wb = useWorkbench();
   const { activeDatabase } = useServer();
   const [saving, setSaving] = useState(false);
+  const phone = useStudioPhone();
+  // The tab whose run folded the editor. A failed run (or a parameter that does not read) opens it again, to fix
+  const [foldedTab, setFoldedTab] = useState<string | null>(null);
+  const folded = phone && foldedTab === wb.activeTab.id && !wb.error && wb.text.trim() !== "";
+  const area = useRef<HTMLDivElement>(null);
+  const bodyId = useId();
+  const wasFolded = useRef(false);
+  useLayoutEffect(() => {
+    if (folded === wasFolded.current) return;
+    wasFolded.current = folded;
+    // Focus in the part that folded away, or lost with it, follows: to the line's Run, or into the opened editor
+    const at = document.activeElement;
+    if (at === document.body || (at && area.current?.contains(at))) {
+      area.current?.querySelector<HTMLElement>(folded ? ".st-fold-run" : ".cm-content")?.focus();
+    }
+  }, [folded]);
+  const run = () => {
+    wb.run();
+    if (phone) setFoldedTab(wb.activeTab.id);
+  };
+  const query = wb.text.trim().replace(/\s+/g, " ");
+  const summary = [query.length > 80 ? `${query.slice(0, 80)}…` : query, parametersText(Object.keys(wb.params).length)];
 
   return (
-    <div className="st-editor">
-      <QueryEditor
-        value={wb.text}
-        onChange={wb.setText}
-        language={wb.language}
-        languages={wb.languages}
-        onLanguageChange={wb.setLanguage}
-        onRun={wb.run}
-        onExplain={wb.explain}
-        onSave={() => setSaving(true)}
-        onHistoryStep={wb.historyStep}
-        running={wb.running}
-        database={activeDatabase}
-      />
-      <QueryParameters key={wb.paramsKey} defaultValue={wb.params} onChange={wb.setParams} />
+    <div ref={area} className="st-editor">
+      {folded ? (
+        <div className="st-fold">
+          <button
+            type="button"
+            className="st-fold-open"
+            aria-expanded="false"
+            aria-controls={bodyId}
+            aria-label={`Edit query: ${summary.filter(Boolean).join(", ")}`}
+            onClick={() => setFoldedTab(null)}
+          >
+            <span className="st-fold-query">{summary[0]}</span>
+            {summary[1] ? <span className="st-fold-count">{summary[1]}</span> : null}
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+              <path d="M4 6l4 4 4-4" />
+            </svg>
+          </button>
+          {/* aria-disabled, not disabled, while running, as the editor's Run: a disabled button drops focus */}
+          <Button
+            variant="primary"
+            className="st-fold-run"
+            aria-disabled={wb.running || undefined}
+            onClick={() => {
+              if (!wb.running) run();
+            }}
+          >
+            {wb.running ? RUNNING_LABEL : RUN_LABEL}
+          </Button>
+        </div>
+      ) : null}
+      {/* Folded, the editor stays mounted: its text, undo history and parameter rows wait under the line */}
+      <div id={bodyId} className="st-editor-body" hidden={folded}>
+        <QueryEditor
+          value={wb.text}
+          onChange={wb.setText}
+          language={wb.language}
+          languages={wb.languages}
+          onLanguageChange={wb.setLanguage}
+          onRun={run}
+          onExplain={wb.explain}
+          onSave={() => setSaving(true)}
+          onHistoryStep={wb.historyStep}
+          running={wb.running}
+          database={activeDatabase}
+        />
+        <QueryParameters key={wb.paramsKey} defaultValue={wb.params} onChange={wb.setParams} />
+      </div>
       <SaveQueryDialog
         open={saving}
         onClose={() => setSaving(false)}
@@ -189,6 +253,12 @@ export function ResultsArea({ explorer }: { explorer: Explorer }) {
   const { ws, querySelection } = explorer;
   // The selection whose table gave way to the results: a new selection lists again
   const [resultsFor, setResultsFor] = useState<Selection | null>(null);
+  const listing = ws.selection.nodes.length >= 2 && resultsFor !== ws.selection;
+  // On a phone the selection table starts folded to its head, so the graph keeps the screen; it stays open, once
+  // opened, until the selection table goes
+  const foldsSelection = useStudioPhone() && listing;
+  const [selectionOpen, setSelectionOpen] = useState(false);
+  if (selectionOpen && !listing) setSelectionOpen(false);
   if (wb.running) return <StateNote kind="running" />;
   if (wb.refused) return <StateNote kind={wb.refused} />;
   if (wb.error) return <StateNote kind="error" message={wb.error} />;
@@ -196,14 +266,14 @@ export function ResultsArea({ explorer }: { explorer: Explorer }) {
   return (
     <ResultsPanel
       result={wb.result}
-      collapsed={wb.resultsCollapsed}
-      onCollapsedChange={wb.setResultsCollapsed}
+      collapsed={foldsSelection ? !selectionOpen : wb.resultsCollapsed}
+      onCollapsedChange={foldsSelection ? (collapsed) => setSelectionOpen(!collapsed) : wb.setResultsCollapsed}
       // The main area shows the table itself; the panel then keeps only its warnings line
       hidden={wb.mainView === "table"}
       json={serverJson(wb.result, wb.rawRows)}
       onSelect={ws.select}
       view={
-        ws.selection.nodes.length >= 2 && resultsFor !== ws.selection
+        listing
           ? {
               title: "Selection",
               actions: (

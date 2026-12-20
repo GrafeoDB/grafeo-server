@@ -49,6 +49,65 @@ body {
   display: contents;
 }
 
+.st-editor-body:not([hidden]) {
+  display: contents;
+}
+
+/* A phone after a run: the editor and its parameters folded to one line, the query's start (a control that opens
+   them again) and Run, in line with the editor's toolbar */
+.st-fold {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+}
+
+.st-fold-open {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: var(--gu-density-compact-control);
+  padding: 0 10px;
+  border: 1px solid var(--gu-border);
+  border-radius: var(--gu-radius-control);
+  background: var(--gu-background);
+  color: var(--gu-muted-foreground);
+  font: 400 12px/1 var(--gu-font-ui);
+  text-align: left;
+  cursor: pointer;
+}
+
+.st-fold-open:hover {
+  border-color: var(--gu-border-strong);
+}
+
+.st-fold-open:focus-visible {
+  outline: var(--gu-focus-width) solid var(--gu-ring);
+  outline-offset: var(--gu-focus-offset);
+}
+
+.st-fold-query {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--gu-foreground);
+  font: 400 13px/1 var(--gu-font-mono);
+  font-variant-ligatures: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.st-fold-count {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.st-fold-open svg {
+  flex: none;
+}
+
 /* The query's parameters under the editor, in line with its toolbar; past a few rows they scroll, so the graph keeps
    its room */
 .st-editor .gu-params {
@@ -106,6 +165,14 @@ body {
 
   .st-editor .gu-params {
     max-height: 25vh;
+  }
+}
+
+/* A phone keeps the selection table's name in its head, which starts folded: it says what the fold holds (the
+   results' head drops its name for the tabs) */
+@media (max-width: 480px) {
+  .gu-results-header:not(:has(.gu-results-tabs)) > .gu-eyebrow {
+    display: block;
   }
 }
 

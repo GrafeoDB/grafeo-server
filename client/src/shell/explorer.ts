@@ -24,6 +24,14 @@ export function selectionQuery({ nodes, edges }: Selection): string {
   return `${match}\nOPTIONAL MATCH (n)-[r]->(m) WHERE id(r) IN ${list(edges.map((id) => id.slice(1)))}\nRETURN n, r, m`;
 }
 
+/** A phone: the shell's phone size at a narrow width, where the inspector is a drawer over the graph. */
+export function useStudioPhone(): boolean {
+  // Both hooks run on every render, so their order never changes
+  const phone = usePhone();
+  const narrow = useNarrow();
+  return phone && narrow;
+}
+
 /**
  * The graph's working set and the stage's keys, held above the workbench areas so the graph, the selection table, the
  * inspector, the status bar and the shortcut help read one selection.
@@ -48,9 +56,7 @@ export function useExplorer() {
   const querySelection = (selection: Selection) => wb.openQuery(selectionQuery(selection), "gql");
   // On a phone the inspector drawer would cover most of the graph: a selection there leaves it shut until Inspect, in
   // the graph's tools, opens it. The other views keep opening it on a selection, as they have no Inspect.
-  const phone = usePhone();
-  const narrow = useNarrow();
-  const drawerOnAsk = phone && narrow && wb.mainView === "graph";
+  const drawerOnAsk = useStudioPhone() && wb.mainView === "graph";
   const [inspecting, setInspecting] = useState(false);
   if (inspecting && !ws.hasSelection) setInspecting(false);
   const inspector = {
