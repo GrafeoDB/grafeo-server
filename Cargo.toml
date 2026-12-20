@@ -19,8 +19,8 @@ repository = "https://github.com/GrafeoDB/grafeo-server"
 
 [workspace.dependencies]
 # Engine
-grafeo-engine = { version = "=0.6.3", default-features = false }
-grafeo-common = { version = "=0.6.3" }
+grafeo-engine = { version = "=0.6.4", default-features = false }
+grafeo-common = { version = "=0.6.4" }
 
 # Internal crates
 grafeo-service = { path = "crates/grafeo-service" }
@@ -96,7 +96,7 @@ authors = ["S.T. Grond"]
 description = "HTTP server for the Grafeo graph database"
 
 [features]
-default = ["lpg", "http", "gwp", "studio", "all-languages", "storage", "algos", "tracing", "auth"]
+default = ["lpg", "http", "gwp", "studio", "all-languages", "storage", "algos", "spatial", "tracing", "auth"]
 
 # Transport layers
 http = ["dep:grafeo-http", "grafeo-service/openapi"]
@@ -125,6 +125,9 @@ all-languages = ["gql", "cypher", "sparql", "gremlin", "graphql", "sql-pgq"]
 
 # Engine: graph algorithms (forwarded)
 algos = ["grafeo-service/algos"]
+
+# Engine: point functions, point(), distance() and withinBBox() (forwarded)
+spatial = ["grafeo-service/spatial"]
 
 # Engine: storage & execution (forwarded)
 parallel = ["grafeo-service/parallel"]
@@ -182,7 +185,7 @@ arrow-export = ["grafeo-service/arrow-export", "grafeo-http?/arrow-export"]
 
 # Tiers (named build profiles)
 full = [
-    "lpg", "http", "studio", "all-languages", "algos", "ai", "triple-store", "storage", "embed",
+    "lpg", "http", "studio", "all-languages", "algos", "spatial", "ai", "triple-store", "storage", "embed",
     "owl-schema", "rdfs-schema", "json-schema", "auth", "tls", "gwp", "bolt",
     "temporal", "import", "metrics", "tracing", "sync", "push-changefeed", "replication",
     "shacl", "ring-index", "arrow-export",

@@ -490,6 +490,7 @@ Start with `--no-default-features` and pick what you need. The matrix below show
 |---------|-------------|----------|
 | `storage` | parallel + wal + spill + mmap | Nothing (recommended for all builds) |
 | `algos` | 22+ graph algorithms via CALL procedures | Nothing |
+| `spatial` | Point functions: `point()`, `distance()`, `withinBBox()` (in the default build) | Nothing |
 | `ai` | vector-index + text-index + hybrid-search + cdc | Nothing |
 | `rdf` | RDF triple store | Enabled automatically by `sparql` |
 | `embed` | In-process ONNX embedding generation (~17 MB) | Nothing |

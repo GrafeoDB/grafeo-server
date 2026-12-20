@@ -57,6 +57,9 @@ all-languages = ["gql", "cypher", "sparql", "gremlin", "graphql", "sql-pgq"]
 # Engine: graph algorithms
 algos = ["grafeo-engine/algos"]
 
+# Engine: point functions, point(), distance() and withinBBox()
+spatial = ["grafeo-engine/spatial"]
+
 # Engine: storage & execution
 parallel = ["grafeo-engine/parallel"]
 wal = ["grafeo-engine/wal"]

@@ -426,6 +426,9 @@ fn detect_features() -> EnabledFeatures {
     if cfg!(feature = "arrow-export") {
         engine.push("arrow-export".to_string());
     }
+    if cfg!(feature = "spatial") {
+        engine.push("spatial".to_string());
+    }
 
     let mut server = Vec::new();
     if cfg!(feature = "auth") {

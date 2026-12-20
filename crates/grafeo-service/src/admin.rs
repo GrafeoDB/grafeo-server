@@ -196,9 +196,10 @@ impl AdminService {
     ) -> Result<types::CacheStatsInfo, ServiceError> {
         let entry = databases.get_available(db_name)?;
 
-        let stats = tokio::task::spawn_blocking(move || entry.db().query_cache().stats())
+        let stats = tokio::task::spawn_blocking(move || entry.db().plan_cache_stats())
             .await
-            .map_err(|e| ServiceError::Internal(e.to_string()))?;
+            .map_err(|e| ServiceError::Internal(e.to_string()))?
+            .map_err(ServiceError::from_engine)?;
 
         let parsed_hit_rate = if stats.parsed_hits + stats.parsed_misses > 0 {
             Some(stats.parsed_hits as f64 / (stats.parsed_hits + stats.parsed_misses) as f64)
