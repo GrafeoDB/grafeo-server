@@ -134,9 +134,7 @@ async fn main() {
             let gwp_state = service.clone();
             let gwp_addr = std::net::SocketAddr::new(host, config.gwp_port);
             let mut gwp_options = build_gwp_options(&config, &service);
-            gwp_options.shutdown = Some(Box::pin(async {
-                tokio::signal::ctrl_c().await.ok();
-            }));
+            gwp_options.shutdown = Some(Box::pin(stop_requested()));
             tokio::spawn(async move {
                 let backend = grafeo_gwp::GrafeoBackend::new(gwp_state);
                 tracing::info!(%gwp_addr, "GWP (gRPC) server ready (standalone)");
@@ -151,9 +149,7 @@ async fn main() {
             let bolt_state = service.clone();
             let bolt_addr = std::net::SocketAddr::new(host, config.bolt_port);
             let mut bolt_options = build_bolt_options(&config, &service);
-            bolt_options.shutdown = Some(Box::pin(async {
-                tokio::signal::ctrl_c().await.ok();
-            }));
+            bolt_options.shutdown = Some(Box::pin(stop_requested()));
             tokio::spawn(async move {
                 let backend =
                     grafeo_boltr::GrafeoBackend::new(bolt_state).with_advertise_addr(bolt_addr);
@@ -165,9 +161,7 @@ async fn main() {
         };
 
         // Wait for shutdown signal, then await handles
-        tokio::signal::ctrl_c()
-            .await
-            .expect("failed to install signal handler");
+        stop_requested().await;
         tracing::info!("Shutdown signal received");
 
         #[cfg(feature = "gwp")]
@@ -260,9 +254,7 @@ async fn main() {
             let gwp_state = service.clone();
             let mut gwp_options = build_gwp_options(&config, &service);
             let gwp_addr = std::net::SocketAddr::new(addr.ip(), config.gwp_port);
-            gwp_options.shutdown = Some(Box::pin(async {
-                tokio::signal::ctrl_c().await.ok();
-            }));
+            gwp_options.shutdown = Some(Box::pin(stop_requested()));
             tokio::spawn(async move {
                 let backend = grafeo_gwp::GrafeoBackend::new(gwp_state);
                 tracing::info!(%gwp_addr, "GWP (gRPC) server ready");
@@ -278,9 +270,7 @@ async fn main() {
             let bolt_state = service.clone();
             let mut bolt_options = build_bolt_options(&config, &service);
             let bolt_addr = std::net::SocketAddr::new(addr.ip(), config.bolt_port);
-            bolt_options.shutdown = Some(Box::pin(async {
-                tokio::signal::ctrl_c().await.ok();
-            }));
+            bolt_options.shutdown = Some(Box::pin(stop_requested()));
             tokio::spawn(async move {
                 let backend =
                     grafeo_boltr::GrafeoBackend::new(bolt_state).with_advertise_addr(bolt_addr);
@@ -302,6 +292,8 @@ async fn main() {
             tracing::info!(%addr, "Grafeo Server ready (HTTPS)");
 
             grafeo_http::tls::serve_tls(listener, tls_config, app, shutdown_signal()).await;
+
+            drain_sessions(&service, config.shutdown_timeout).await;
 
             #[cfg(feature = "gwp")]
             if let Some(handle) = gwp_handle {
@@ -511,17 +503,36 @@ fn build_bolt_options(config: &Config, service: &ServiceState) -> grafeo_boltr::
 
 /// Flushes and stops the audit log writer, so a graceful shutdown does not
 /// abandon queued audit events.
+#[cfg(any(feature = "http", feature = "gwp", feature = "bolt"))]
 fn shutdown_audit(service: &ServiceState) {
     if let Some(audit) = service.audit() {
         audit.shutdown();
     }
 }
 
-#[cfg(feature = "http")]
-async fn shutdown_signal() {
+/// Completes when the server is asked to stop: Ctrl+C (SIGINT), or on Unix
+/// SIGTERM, which `docker stop` and Kubernetes send to the container's PID 1.
+#[cfg(any(feature = "http", feature = "gwp", feature = "bolt"))]
+async fn stop_requested() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate =
+            signal(SignalKind::terminate()).expect("failed to install signal handler");
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.expect("failed to install signal handler"),
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
     tokio::signal::ctrl_c()
         .await
         .expect("failed to install signal handler");
+}
+
+#[cfg(feature = "http")]
+async fn shutdown_signal() {
+    stop_requested().await;
     tracing::info!("Shutdown signal received");
 }
 
