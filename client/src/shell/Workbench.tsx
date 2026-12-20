@@ -15,6 +15,7 @@ import {
   StateNote,
   TextInput,
   ViewSwitch,
+  locationOf,
   type Dimension,
   type LayoutName,
   type QueryResult,
@@ -120,12 +121,14 @@ export function MainArea() {
         onChange={(next) => setLayout(next as LayoutName)}
       />
     );
+    // Nodes with a point property are drawn where they are: on a map in 2D, on the globe in 3D
     body = (
       <GraphStage
         result={result}
         dimension={dimension}
         onDimensionChange={setDimension}
         layout={layout}
+        positionOf={locationOf}
         view={{
           running,
           error: wb.error,
