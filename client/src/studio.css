@@ -97,10 +97,15 @@ body {
   font-variant-ligatures: none;
 }
 
-/* Phone width: the status bar keeps state, counts and timing; the host is on the Databases page */
+/* Phone width: the status bar keeps state, counts and timing; the host is on the Databases page. The parameters
+   scroll sooner, so the graph keeps a usable height under the editor */
 @media (max-width: 600px) {
   .gu-statusbar-end .gu-status-item:last-child {
     display: none;
+  }
+
+  .st-editor .gu-params {
+    max-height: 25vh;
   }
 }
 
