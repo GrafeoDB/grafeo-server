@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { useStageShortcuts, useWorkingSet, type Dimension, type Selection } from "@grafeo-db/ui";
+import { useNarrow, usePhone, useStageShortcuts, useWorkingSet, type Dimension, type Selection } from "@grafeo-db/ui";
 import { api } from "../api/client";
 import { toQueryResult } from "../adapter/toQueryResult";
 import { useServer } from "../context/ServerContext";
@@ -46,7 +46,22 @@ export function useExplorer() {
   const keys = useStageShortcuts({ stage, dimension, workingSet: ws, characterKeys: CHARACTER_KEYS });
   /** The selection as GQL in the editor, as an example opens (a new tab when the active one holds text); runs nothing. */
   const querySelection = (selection: Selection) => wb.openQuery(selectionQuery(selection), "gql");
-  return { ws, keys, stage, dimension, setDimension, querySelection };
+  // On a phone the inspector drawer would cover most of the graph: a selection there leaves it shut until Inspect, in
+  // the graph's tools, opens it. The other views keep opening it on a selection, as they have no Inspect.
+  const phone = usePhone();
+  const narrow = useNarrow();
+  const drawerOnAsk = phone && narrow && wb.mainView === "graph";
+  const [inspecting, setInspecting] = useState(false);
+  if (inspecting && !ws.hasSelection) setInspecting(false);
+  const inspector = {
+    /** Shows Inspect, which opens and closes the drawer. */
+    onAsk: drawerOnAsk && ws.hasSelection,
+    open: ws.hasSelection && (!drawerOnAsk || inspecting),
+    toggle: () => setInspecting((was) => !was),
+    // On a phone closing the drawer keeps the selection, as it opened without clearing anything
+    close: drawerOnAsk ? () => setInspecting(false) : ws.clear,
+  };
+  return { ws, keys, stage, dimension, setDimension, querySelection, inspector };
 }
 
 export type Explorer = ReturnType<typeof useExplorer>;

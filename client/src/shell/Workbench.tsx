@@ -116,7 +116,7 @@ const LAYOUTS: { value: LayoutName; label: string }[] = [
 export function MainArea({ explorer }: { explorer: Explorer }) {
   const wb = useWorkbench();
   const { result, running, mainView } = wb;
-  const { ws, keys, stage, dimension, setDimension, querySelection } = explorer;
+  const { ws, keys, stage, dimension, setDimension, querySelection, inspector } = explorer;
   const [layout, setLayout] = useState<LayoutName>("classic");
   let body: ReactNode;
   if (mainView === "graph" || !result || running) {
@@ -130,6 +130,11 @@ export function MainArea({ explorer }: { explorer: Explorer }) {
           onChange={(next) => setLayout(next as LayoutName)}
         />
         <SelectionBar workingSet={ws} onQuerySelection={querySelection} />
+        {inspector.onAsk ? (
+          <Button size="sm" variant="ghost" aria-expanded={inspector.open} onClick={inspector.toggle}>
+            Inspect
+          </Button>
+        ) : null}
       </>
     );
     // Nodes with a point property are drawn where they are: on a map in 2D, on the globe in 3D. The stage element is

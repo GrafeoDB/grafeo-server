@@ -111,8 +111,8 @@ export default function StudioShell() {
       editor={<EditorArea />}
       main={<MainArea explorer={explorer} />}
       inspector={<InspectorArea explorer={explorer} />}
-      inspectorOpen={explorer.ws.hasSelection && wb.result !== null && !wb.running}
-      onInspectorClose={explorer.ws.clear}
+      inspectorOpen={explorer.inspector.open && wb.result !== null && !wb.running}
+      onInspectorClose={explorer.inspector.close}
       results={<ResultsArea explorer={explorer} />}
       status={<StudioStatus explorer={explorer} />}
     />
