@@ -119,7 +119,12 @@ export default function StudioSidebar() {
         <ServerRows />
       </SidebarSection>
 
-      <SidebarSection title="Databases" refused={databases.state === "refused" ? databases.refused : undefined}>
+      {/* A failed list is a note under the section's title, so it takes the section's padding */}
+      <SidebarSection
+        title="Databases"
+        refused={databases.state === "refused" ? databases.refused : undefined}
+        plain={databases.state === "failed"}
+      >
         {databases.state === "ready"
           ? databases.data.map((db) => (
               <SidebarItem
@@ -131,12 +136,12 @@ export default function StudioSidebar() {
               />
             ))
           : null}
+        {databases.state === "failed" ? (
+          <p className="st-note st-note-error" role="alert">
+            The database list did not load: {databases.message}
+          </p>
+        ) : null}
       </SidebarSection>
-      {databases.state === "failed" ? (
-        <p className="st-note st-note-error" role="alert">
-          The database list did not load: {databases.message}
-        </p>
-      ) : null}
 
       <SidebarSection title={`Schema · ${activeDatabase}`} plain>
         {schema.state === "failed" ? (
