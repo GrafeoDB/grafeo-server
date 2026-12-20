@@ -37,7 +37,7 @@ impl SearchService {
         })
         .await
         .map_err(|e| ServiceError::Internal(e.to_string()))?
-        .map_err(|e| ServiceError::BadRequest(e.to_string()))?;
+        .map_err(ServiceError::from_engine)?;
 
         Ok(results
             .into_iter()
@@ -77,7 +77,7 @@ impl SearchService {
         })
         .await
         .map_err(|e| ServiceError::Internal(e.to_string()))?
-        .map_err(|e| ServiceError::BadRequest(e.to_string()))?;
+        .map_err(ServiceError::from_engine)?;
 
         Ok(results
             .into_iter()
@@ -129,7 +129,7 @@ impl SearchService {
         })
         .await
         .map_err(|e| ServiceError::Internal(e.to_string()))?
-        .map_err(|e| ServiceError::BadRequest(e.to_string()))?;
+        .map_err(ServiceError::from_engine)?;
 
         Ok(results
             .into_iter()
