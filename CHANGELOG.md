@@ -2,6 +2,39 @@
 
 All notable changes to grafeo-server, the Grafeo graph database server (HTTP, GWP and Bolt).
 
+## [0.6.4] - Unreleased
+
+Points release: on grafeo 0.6.4, points travel over HTTP, GWP and Bolt, a TIMESTAMP reads as a date and time on every protocol, and HTTP query responses list the statement's warnings. HTTP query parameters are now plain JSON with grafeo's tags, so a client that sent the engine's serde form (`{"Int64": 30}`) sends `30`; HTTP results write every value as grafeo's bindings do, so a client that read the TIMESTAMP text, `$datetime`, byte arrays, `{nodes, edges}` paths, the counters' `$value` or a SPARQL term as a plain value reads the tags listed under Changed. Queries that grafeo 0.6.4 refuses or answers differently are listed in its changelog.
+
+### Added
+
+- **Points travel over HTTP, GWP and Bolt** (Experimental): over HTTP a point is `{"$point": {"crs": "wgs-84", "longitude": 4.9041, "latitude": 52.3676}}` (`height` in 3D, `x`, `y` and `z` for the Cartesian systems), as grafeo's bindings write it; GWP sends the same tagged record and Bolt its `Point2D` or `Point3D` structure with the SRID. Each protocol takes a point parameter in the same form; over HTTP `crs` is read without case, `srid` (4326, 4979, 7203, 9157) may stand in its place, and content that makes no point stays a map.
+- **Point functions are in the default build**: the new `spatial` feature (in the default and `full` builds) turns on `point()`, `distance()` and `withinBBox()`.
+- **HTTP query responses list their warnings**: `warnings` holds `{code, kind, message}` for each warning the statement raised, as grafeo gives them (GQLSTATUS class `01`, `kind` `deprecation` or `notice`), ordered by code, and is empty when there are none; also per statement in `/batch` and over the WebSocket.
+- **`/health` says how logins are checked**: `auth.credentials` is true when the server checks credentials, and `auth.token_store` when it keeps API tokens (`/admin/tokens`).
+
+### Changed
+
+Requests that ran on 0.6.3 and now fail or answer differently.
+
+- **Breaking: HTTP query parameters are plain JSON**: `params` values are read as grafeo's bindings read them, so `30` is an integer, an object is a map, and a tagged object (`{"$point": ...}`, `{"$timestamp_us": ...}`, `{"$date": ...}` and the others) is the value it stands for. 0.6.3 took only the engine's serde form (`{"Int64": 30}`), which is now an ordinary map.
+- **Breaking: a zoned datetime is `$zoned_datetime` in HTTP results**: `{"$zoned_datetime": "2024-06-15T10:30:00+05:30"}`, the tag grafeo writes and HTTP parameters read, in place of `$datetime`.
+- **Breaking: bytes are `$bytes` in HTTP results**: `{"$bytes": "AQID/w=="}`, their standard base64, in place of an array of numbers; a parameter in that form is bytes.
+- **Breaking: a path is `$path` in HTTP results**: `{"$path": {"nodes": [...], "edges": [...]}}` in place of the bare `{nodes, edges}` object, which an ordinary map could not be told apart from. The Studio reads the new form.
+- **Breaking: NaN and the infinities are `$float` in HTTP results**: `{"$float": "NaN"}`, `{"$float": "Infinity"}` and `{"$float": "-Infinity"}` in place of `null`; a parameter in that form is the float.
+- **Breaking: an RDF term is `$term` in HTTP results**: `{"$term": {"type": "literal", "value": "Alix", "xml:lang": "en"}}`, the term form of SPARQL 1.1 Query Results JSON, in place of a plain value (`"Alix"`, `30`, an IRI's text); a parameter in that form is the term. The SPARQL protocol endpoint (`/db/{name}/sparql`) answers in the SPARQL results formats as before, unless asked for `application/json`.
+- **Breaking: counters give the count per replica in HTTP results**: a G-Counter is `{"$gcounter": {"<replica>": <count>}}` and a PN-Counter `{"$pncounter": {"pos": {...}, "neg": {...}}}`, as grafeo writes them; the `$value` total is gone.
+
+### Fixed
+
+- **A TIMESTAMP reads as a date and time on every protocol**: HTTP sends `{"$timestamp_us": <integer>}`, the microseconds since the epoch as grafeo's bindings send it, and GWP and Bolt send their `LocalDateTime`, which each also takes as a parameter. All three sent Rust's debug text (`Timestamp(1705314600000000μs)`), which no client could read.
+- **The server stops cleanly on SIGTERM**: `docker stop` and Kubernetes send SIGTERM, which the server ignored as a container's PID 1, so each stop waited out the grace period and ended in a kill, with WAL recovery at the next start. It now shuts down as on Ctrl+C, and a TLS server also closes its open HTTP transactions first, as a plain one does.
+- **A search error keeps its status**: `/search/vector`, `/search/text` and `/search/hybrid` answered every engine error with a 400; an engine error now answers as it does for a query (503 on a database that is being restored, 500 for an internal error).
+
+### Dependencies
+
+- **grafeo-engine and grafeo-common 0.6.4** (pinned `=0.6.4`, from 0.6.3): points and query warnings; `||` with a value that is not a string raises `22G12`, a value where a pattern needs a node fails with `GRAFEO-Q002`, and a result larger than the query memory limit fails with `GRAFEO-S001`. See the engine's [0.6.4 changelog](https://github.com/GrafeoDB/grafeo/blob/main/CHANGELOG.md) for every change.
+
 ## [0.6.3] - 2026-11-15
 
 Listener, security and Studio release: next to HTTP, GWP and Bolt open only when asked for, remote statements no longer read or write files on the server, and the Studio is rebuilt in the Grafeo design. Anyone who connected over GWP to the standard image (`latest`) passes `--gwp` (or `GRAFEO_GWP=true`) and publishes port 7688; the full image starts both. A deployment that loads files by query (`LOAD CSV`, `grafeo.load_nodes_csv`) passes `--allow-external-access` and runs those statements as an admin; a server without credentials reached by a host name (a service name, a LAN name, a proxy) lists that name in `--trusted-hosts`, and so does a Basic-auth server whose Studio is opened by one.
