@@ -407,7 +407,8 @@ async fn triple_count(base: &str) -> Value {
         .unwrap();
     assert!(resp.status().is_success());
     let body: Value = resp.json().await.unwrap();
-    body["rows"][0][0].clone()
+    // The count is a typed literal, in the `$term` tag.
+    body["rows"][0][0]["$term"]["value"].clone()
 }
 
 #[cfg(feature = "sparql")]
@@ -429,7 +430,7 @@ async fn a_sparql_update_over_get_changes_nothing() {
     }
     assert_eq!(
         triple_count(&base).await,
-        serde_json::json!(0),
+        serde_json::json!("0"),
         "nothing was written"
     );
 

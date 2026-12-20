@@ -110,7 +110,7 @@ pub use state::AppState;
     ),
     components(
         schemas(
-            types::QueryRequest, types::QueryResponse, types::TxBeginRequest,
+            types::QueryRequest, types::QueryResponse, types::QueryWarning, types::TxBeginRequest,
             types::TransactionResponse, types::HealthResponse, types::AuthStatus, types::EnabledFeatures, ErrorBody,
             types::CreateDatabaseRequest, types::DatabaseType, types::StorageMode,
             types::DatabaseOptions, types::ListDatabasesResponse, DatabaseSummary,

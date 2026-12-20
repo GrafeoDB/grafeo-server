@@ -14,6 +14,17 @@ export interface QueryResponse {
   rows_scanned?: number;
   /** What a write changed; only on statements that write. */
   counters?: Record<string, number>;
+  /** The warnings the statement raised, each once, ordered by code; empty when none. */
+  warnings: QueryWarning[];
+}
+
+/** A warning a statement raised: a GQLSTATUS of class 01, as the engine gives it. */
+export interface QueryWarning {
+  /** For example "01X01". */
+  code: string;
+  /** "deprecation" or "notice"; later engine releases may add kinds. */
+  kind: string;
+  message: string;
 }
 
 export interface TransactionResponse {

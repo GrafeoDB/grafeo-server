@@ -52,6 +52,22 @@ pub struct QueryResponse {
     /// What the statement's writes changed. Omitted when it wrote nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counters: Option<grafeo_service::types::WriteCountersInfo>,
+    /// The warnings the statement raised, each once, ordered by code; empty
+    /// when it raised none.
+    pub warnings: Vec<QueryWarning>,
+}
+
+/// A warning a statement raised: a completion condition of GQLSTATUS class
+/// `01`, as the engine gives it.
+#[derive(Serialize, ToSchema)]
+pub struct QueryWarning {
+    /// Its GQLSTATUS code, of class `01` (e.g. "01X01").
+    pub code: String,
+    /// "deprecation" for a form that still runs but is going away, "notice"
+    /// for anything else; later engine releases may add kinds.
+    pub kind: String,
+    /// What it says, naming the replacement of a deprecated form.
+    pub message: String,
 }
 
 #[derive(Deserialize, ToSchema)]

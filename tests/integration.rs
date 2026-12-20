@@ -608,7 +608,11 @@ async fn readme_examples_sparql() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["rows"][0][0], "Alice", "{body}");
+    assert_eq!(
+        body["rows"][0][0],
+        json!({"$term": {"type": "literal", "value": "Alice"}}),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -9747,7 +9751,7 @@ async fn insert_rdf_terms(client: &Client, base: &str) {
 }
 
 #[tokio::test]
-async fn sparql_rows_hold_plain_values() {
+async fn sparql_rows_hold_term_tags() {
     let base = spawn_server().await;
     let client = Client::new();
     insert_rdf_terms(&client, &base).await;
@@ -9759,9 +9763,18 @@ async fn sparql_rows_hold_plain_values() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
+    let term = |term: Value| json!({ "$term": term });
     assert_eq!(
         body["rows"][0],
-        json!(["http://example.org/alix", "Alix", 30]),
+        json!([
+            term(json!({"type": "uri", "value": "http://example.org/alix"})),
+            term(json!({"type": "literal", "value": "Alix", "xml:lang": "en"})),
+            term(json!({
+                "type": "literal",
+                "value": "30",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+            })),
+        ]),
         "{body}"
     );
 }
@@ -10217,6 +10230,309 @@ async fn gwp_auth_catalog_needs_a_session() {
     assert_eq!(
         graph_names(&catalog.list_graphs("default").await.unwrap()),
         vec!["authorized"]
+    );
+    session.close().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Points, timestamps and warnings (grafeo 0.6.4)
+// ---------------------------------------------------------------------------
+
+/// Runs one GQL query over HTTP with parameters and returns the JSON body.
+async fn query_json(base: &str, query: &str, params: Value) -> Value {
+    let resp = Client::new()
+        .post(format!("{base}/query"))
+        .json(&json!({"query": query, "params": params}))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn points_go_in_and_out_as_point_tags() {
+    let base = spawn_server().await;
+    let body = query_json(
+        &base,
+        "CREATE (n:Place {name: 'Amsterdam', loc: $amsterdam}) \
+         RETURN n.loc AS amsterdam, $summit AS summit, $grid AS grid, $refused AS refused",
+        json!({
+            "amsterdam": {"$point": {"crs": "WGS-84", "longitude": 4.9041, "latitude": 52.3676}},
+            "summit": {"$point": {"x": 6.8652, "y": 45.8326, "z": 4805.59, "srid": 4979}},
+            "grid": {"$point": {"x": 3, "y": -0.5}},
+            "refused": {"$point": {"x": 1.0}},
+        }),
+    )
+    .await;
+    assert_eq!(
+        body["rows"][0],
+        json!([
+            {"$point": {"crs": "wgs-84", "longitude": 4.9041, "latitude": 52.3676}},
+            {"$point": {"crs": "wgs-84-3d", "longitude": 6.8652, "latitude": 45.8326, "height": 4805.59}},
+            {"$point": {"crs": "cartesian", "x": 3.0, "y": -0.5}},
+            {"$point": {"x": 1.0}},
+        ]),
+        "{body}"
+    );
+    // The stored point reads back as a point.
+    let body = query_json(
+        &base,
+        "MATCH (n:Place) WHERE n.loc = $loc RETURN n.name, n.loc.latitude",
+        json!({"loc": {"$point": {"longitude": 4.9041, "latitude": 52.3676}}}),
+    )
+    .await;
+    assert_eq!(body["rows"], json!([["Amsterdam", 52.3676]]), "{body}");
+}
+
+#[cfg(feature = "spatial")]
+#[tokio::test]
+async fn point_functions_return_point_tags() {
+    let base = spawn_server().await;
+    let body = query_json(
+        &base,
+        "RETURN point({x: 1, y: 2, z: 3}) AS p, \
+         distance(point({longitude: 0, latitude: 0}), point({longitude: 0, latitude: 0})) AS d",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        body["rows"][0],
+        json!([{"$point": {"crs": "cartesian-3d", "x": 1.0, "y": 2.0, "z": 3.0}}, 0.0]),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn timestamps_go_in_and_out_as_micros() {
+    let base = spawn_server().await;
+    let body = query_json(
+        &base,
+        "RETURN $t AS t",
+        json!({"t": {"$timestamp_us": 1_705_314_600_123_456_i64}}),
+    )
+    .await;
+    assert_eq!(
+        body["rows"][0][0],
+        json!({"$timestamp_us": 1_705_314_600_123_456_i64}),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn tagged_values_go_in_and_out_as_grafeo_writes_them() {
+    let base = spawn_server().await;
+    let tags = json!({
+        "b": {"$bytes": "AQID/w=="},
+        "z": {"$zoned_datetime": "2024-06-15T10:30:00+05:30"},
+        "f": {"$float": "-Infinity"},
+    });
+    let body = query_json(&base, "RETURN $b AS b, $z AS z, $f AS f", tags.clone()).await;
+    assert_eq!(
+        body["rows"][0],
+        json!([tags["b"], tags["z"], tags["f"]]),
+        "{body}"
+    );
+    query_json(&base, "INSERT (:A {n: 1})-[:R]->(:B {n: 2})", json!({})).await;
+    let body = query_json(&base, "MATCH p = (:A)-[:R]->(:B) RETURN p", json!({})).await;
+    let path = &body["rows"][0][0]["$path"];
+    assert_eq!(path["nodes"].as_array().map(Vec::len), Some(2), "{body}");
+    assert_eq!(path["edges"].as_array().map(Vec::len), Some(1), "{body}");
+}
+
+#[tokio::test]
+async fn params_are_plain_json_values() {
+    let base = spawn_server().await;
+    let body = query_json(
+        &base,
+        "RETURN $name AS name, $age + 1 AS next, $tags AS tags",
+        json!({"name": "Alix", "age": 30, "tags": ["a", "b"]}),
+    )
+    .await;
+    assert_eq!(body["rows"][0], json!(["Alix", 31, ["a", "b"]]), "{body}");
+    let resp = Client::new()
+        .post(format!("{base}/query"))
+        .json(&json!({"query": "RETURN 1", "params": [1, 2]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+}
+
+#[tokio::test]
+async fn query_responses_list_their_warnings() {
+    let base = spawn_server().await;
+    let body = query_json(&base, "RETURN 1 AS one", json!({})).await;
+    assert_eq!(body["warnings"], json!([]), "{body}");
+
+    let body = query_json(
+        &base,
+        "RETURN [1] + [2] AS l, ZONED DATETIME '2024-01-15T10:30:00+01:00' AS z",
+        json!({}),
+    )
+    .await;
+    let warnings = body["warnings"].as_array().unwrap();
+    let codes: Vec<&str> = warnings
+        .iter()
+        .map(|w| w["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["01X01", "01X02"], "{body}");
+    assert!(
+        warnings.iter().all(|w| w["kind"] == "deprecation"),
+        "{body}"
+    );
+    assert!(
+        warnings[1]["message"].as_str().unwrap().contains("`||`"),
+        "{body}"
+    );
+
+    // The batch endpoint carries them per statement.
+    let resp = Client::new()
+        .post(format!("{base}/batch"))
+        .json(&json!({"queries": [{"query": "RETURN 1"}, {"query": "RETURN [1] + [2]"}]}))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["results"][0]["warnings"], json!([]), "{body}");
+    assert_eq!(body["results"][1]["warnings"][0]["code"], "01X02", "{body}");
+}
+
+#[tokio::test]
+async fn health_says_whether_credentials_and_tokens_are_kept() {
+    let base = spawn_server().await;
+    let body: Value = Client::new()
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        body["auth"],
+        json!({"credentials": false, "token_store": false}),
+        "{body}"
+    );
+}
+
+#[cfg(feature = "auth")]
+#[tokio::test]
+async fn health_flags_follow_the_auth_configuration() {
+    let health = |base: String| async move {
+        let body: Value = Client::new()
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        (
+            body["auth"]["credentials"].clone(),
+            body["auth"]["token_store"].clone(),
+        )
+    };
+    let token_only = spawn_server_with_auth("secret-token").await;
+    assert_eq!(health(token_only).await, (json!(true), json!(false)));
+    let (with_store, _, _) = spawn_server_with_token_store("admin-token", vec![]).await;
+    assert_eq!(health(with_store).await, (json!(true), json!(true)));
+}
+
+#[cfg(feature = "gwp")]
+#[tokio::test]
+async fn gwp_points_and_timestamps_round_trip() {
+    let (_http, gwp_endpoint) = spawn_server_with_gwp().await;
+    let conn = gwp::client::GqlConnection::connect(&gwp_endpoint)
+        .await
+        .unwrap();
+    let mut session = conn.create_session().await.unwrap();
+    let field = |name: &str, value: gwp::types::Value| gwp::types::Field {
+        name: name.to_string(),
+        value,
+    };
+    let point = gwp::types::Value::Record(gwp::types::Record {
+        fields: vec![field(
+            "$point",
+            gwp::types::Value::Record(gwp::types::Record {
+                fields: vec![
+                    field("crs", gwp::types::Value::String("cartesian".to_string())),
+                    field("x", gwp::types::Value::Float(3.0)),
+                    field("y", gwp::types::Value::Float(-0.5)),
+                ],
+            }),
+        )],
+    });
+    let timestamp = gwp::types::Value::LocalDateTime(gwp::types::LocalDateTime {
+        date: gwp::types::Date {
+            year: 2024,
+            month: 1,
+            day: 15,
+        },
+        time: gwp::types::LocalTime {
+            hour: 10,
+            minute: 30,
+            second: 0,
+            nanosecond: 123_456_000,
+        },
+    });
+    let params = std::collections::HashMap::from([
+        ("p".to_string(), point.clone()),
+        ("t".to_string(), timestamp.clone()),
+    ]);
+    let mut cursor = session
+        .execute("RETURN $p AS p, $t AS t, $p.x AS x", params)
+        .await
+        .unwrap();
+    let rows = cursor.collect_rows().await.unwrap();
+    assert_eq!(
+        rows[0],
+        vec![point, timestamp, gwp::types::Value::Float(3.0)]
+    );
+    session.close().await.unwrap();
+}
+
+#[cfg(feature = "bolt")]
+#[tokio::test]
+async fn bolt_points_and_timestamps_round_trip() {
+    use boltr::types::{BoltLocalDateTime, BoltPoint2D, BoltPoint3D, BoltValue};
+    let (_http, bolt_addr) = spawn_server_with_bolt().await;
+    let mut session = boltr::client::BoltSession::connect(bolt_addr)
+        .await
+        .unwrap();
+    let wgs84 = BoltValue::Point2D(BoltPoint2D {
+        srid: 4326,
+        x: 4.9041,
+        y: 52.3676,
+    });
+    let cartesian_3d = BoltValue::Point3D(BoltPoint3D {
+        srid: 9157,
+        x: 0.1,
+        y: 0.2,
+        z: 0.3,
+    });
+    let timestamp = BoltValue::LocalDateTime(BoltLocalDateTime {
+        seconds: 1_705_314_600,
+        nanoseconds: 123_456_000,
+    });
+    let params = std::collections::HashMap::from([
+        ("p".to_string(), wgs84.clone()),
+        ("q".to_string(), cartesian_3d.clone()),
+        ("t".to_string(), timestamp.clone()),
+    ]);
+    let result = session
+        .run_with_params(
+            "RETURN $p AS p, $q AS q, $t AS t, $p.latitude AS lat",
+            params,
+            boltr::types::BoltDict::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.records[0],
+        vec![wgs84, cartesian_3d, timestamp, BoltValue::Float(52.3676)]
     );
     session.close().await.unwrap();
 }

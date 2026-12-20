@@ -131,6 +131,16 @@ curl -X POST http://localhost:7474/query \
 #              "properties_set": 2, "labels_added": 2, "labels_removed": 0}
 ```
 
+`params` is a JSON object read as Grafeo's bindings read one: plain JSON values, and a tagged object for the types JSON has no literal for. Results use the same tags: `{"$point": {"crs": "wgs-84", "longitude": 4.9041, "latitude": 52.3676}}` (`height` in 3D, `x`, `y`, `z` for `cartesian` and `cartesian-3d`; a parameter may give `srid` 4326, 4979, 7203 or 9157 for `crs`), `{"$timestamp_us": 1705314600000000}`, `{"$date": "2024-01-15"}`, `{"$time": ...}`, `{"$duration": ...}`, `{"$zoned_datetime": ...}`, `{"$decimal": "1.50"}`, `{"$bytes": "AQID/w=="}` (base64), `{"$float": "NaN"}` (also `Infinity` and `-Infinity`) and `{"$term": {"type": "uri", "value": ...}}` (an RDF term). Results also give a path as `{"$path": {"nodes": [...], "edges": [...]}}` and the counters as `{"$gcounter": {...}}` and `{"$pncounter": {"pos": {...}, "neg": {...}}}`. Every response also lists the statement's `warnings` (`code`, `kind`, `message`), empty when there are none.
+
+```bash
+curl -X POST http://localhost:7474/query \
+  -H "Content-Type: application/json" \
+  -d '{"query": "RETURN $where AS here, [1] + [2] AS joined", "params": {"where": {"$point": {"x": 5, "y": 52, "srid": 4326}}}}'
+# "rows": [[{"$point": {"crs": "wgs-84", "latitude": 52.0, "longitude": 5.0}}, [1, 2]]],
+# "warnings": [{"code": "01X02", "kind": "deprecation", "message": "..."}]
+```
+
 ### Graph Algorithms (CALL Procedures)
 
 All query endpoints support `CALL` procedures for 22+ built-in graph algorithms:

@@ -124,7 +124,7 @@ fn sparql_term_json(value: &grafeo_common::Value) -> serde_json::Value {
 
 /// An RDF term as SPARQL Results JSON gives it: a plain `xsd:string`
 /// literal has no `datatype`, a tagged one has `xml:lang`.
-fn rdf_term_json(term: &grafeo_common::types::rdf::Term) -> serde_json::Value {
+pub(crate) fn rdf_term_json(term: &grafeo_common::types::rdf::Term) -> serde_json::Value {
     use grafeo_common::types::rdf::{Literal, Term};
     match term {
         Term::Iri(iri) => serde_json::json!({ "type": "uri", "value": iri.as_str() }),
