@@ -73,6 +73,15 @@ test("runs a query and shows its graph, table and inspector", async ({ page }) =
   await expect(page.getByRole("complementary", { name: "Inspector" }).getByText("Richard Hendricks").first()).toBeVisible();
 });
 
+test("a relationship cell selects its relationship, and the inspector shows it", async ({ page }) => {
+  await open(page);
+  await seed(page);
+  await page.getByRole("table", { name: "Results" }).getByRole("button", { name: "KNOWS, Richard Hendricks to Jared Dunn" }).click();
+  const inspector = page.getByRole("complementary", { name: "Inspector" });
+  await expect(inspector.getByText("KNOWS").first()).toBeVisible();
+  await expect(inspector.getByText("2014").first()).toBeVisible();
+});
+
 test("shows a failed query as an error, never as an empty result", async ({ page }) => {
   await open(page);
   await run(page, "MATCH (n RETURN n");
@@ -310,6 +319,26 @@ test("a page visit keeps the graph as it was", async ({ page }) => {
     await expect(page.locator('.gu-shell-main .gu-graph canvas[data-e2e-mark="kept"]')).toHaveCount(1);
   }
   await expect(page.getByText("2 nodes · 1 edge", { exact: false })).toBeVisible();
+});
+
+test("the graph's layout worker and its WebAssembly load from the Studio's assets", async ({ page, context, browserName }) => {
+  test.skip(browserName !== "chromium", "Chromium reports a worker's own requests; the files are the same in every browser");
+  // The wasm is fetched by the worker, so its answer is the context's, not the page's
+  const assets: string[] = [];
+  context.on("response", (res) => {
+    const path = new URL(res.url()).pathname;
+    if (/worker|\.wasm$/.test(path)) assets.push(`${path} ${res.status()} ${res.headers()["content-type"]}`);
+  });
+  await open(page);
+  await seed(page);
+  await expect
+    .poll(() => assets)
+    .toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/^\/studio\/assets\/engine-wasm\.worker-[^/ ]+\.js 200 \S*javascript/),
+        expect.stringMatching(/^\/studio\/assets\/kosmeo_bg-[^/ ]+\.wasm 200 application\/wasm$/),
+      ]),
+    );
 });
 
 test("switching database keeps the workbench mounted", async ({ page }) => {
