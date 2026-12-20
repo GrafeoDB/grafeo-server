@@ -87,6 +87,18 @@ pub struct HealthResponse {
     pub active_sessions: usize,
     /// Compiled feature flags for this build.
     pub features: EnabledFeatures,
+    /// How the server checks logins.
+    pub auth: AuthStatus,
+}
+
+/// How the server checks logins, so a client knows what to offer.
+#[derive(Serialize, ToSchema)]
+pub struct AuthStatus {
+    /// Whether the server checks credentials (a token, a Basic login or a
+    /// token store is configured).
+    pub credentials: bool,
+    /// Whether the server keeps API tokens, so `/admin/tokens` manages them.
+    pub token_store: bool,
 }
 
 #[derive(Serialize, ToSchema)]

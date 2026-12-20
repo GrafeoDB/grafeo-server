@@ -36,6 +36,15 @@ export interface HealthResponse {
   uptime_seconds: number;
   active_sessions: number;
   features: EnabledFeatures;
+  auth: AuthStatus;
+}
+
+/** How the server checks logins. */
+export interface AuthStatus {
+  /** Whether the server checks credentials. */
+  credentials: boolean;
+  /** Whether the server keeps API tokens (`/admin/tokens`). */
+  token_store: boolean;
 }
 
 export type DatabaseType =

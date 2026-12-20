@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
 use crate::state::AppState;
-use crate::types::{HealthResponse, ResourceDefaults, SystemResources};
+use crate::types::{AuthStatus, HealthResponse, ResourceDefaults, SystemResources};
 
 /// Check server health.
 ///
@@ -20,6 +20,12 @@ use crate::types::{HealthResponse, ResourceDefaults, SystemResources};
 )]
 pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
     let dbs = state.databases();
+    #[cfg(feature = "auth")]
+    let (credentials, token_store) = state
+        .auth()
+        .map_or((false, false), |auth| (true, auth.token_store().is_some()));
+    #[cfg(not(feature = "auth"))]
+    let (credentials, token_store) = (false, false);
     Json(HealthResponse {
         status: "ok".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -29,6 +35,10 @@ pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
         uptime_seconds: state.uptime_secs(),
         active_sessions: state.sessions().active_count(),
         features: state.enabled_features().clone(),
+        auth: AuthStatus {
+            credentials,
+            token_store,
+        },
     })
 }
 
