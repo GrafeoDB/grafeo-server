@@ -108,21 +108,17 @@ body {
   color: var(--gu-muted-foreground);
 }
 
-.st-link-button {
-  padding: 0;
-  border: 0;
-  background: none;
+.st-link {
   color: var(--gu-link);
-  font: inherit;
   font-weight: 500;
-  cursor: pointer;
+  text-decoration: none;
 }
 
-.st-link-button:hover {
+.st-link:hover {
   text-decoration: underline;
 }
 
-.st-link-button:focus-visible {
+.st-link:focus-visible {
   outline: var(--gu-focus-width) solid var(--gu-ring);
   outline-offset: var(--gu-focus-offset);
 }
@@ -314,16 +310,11 @@ body {
   text-decoration: none;
 }
 
-/* Restore to a point in time */
+/* A line with its action beside it */
 .st-field-row {
   display: flex;
   gap: 8px;
   align-items: center;
-}
-
-.st-epoch {
-  width: 140px;
-  font-variant-numeric: tabular-nums;
 }
 
 .st-hint {
@@ -335,46 +326,9 @@ body {
   color: var(--gu-foreground);
 }
 
-.st-picks {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 10px;
-}
-
-.st-pick {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 24px;
-  padding: 0 8px;
-  border: 1px solid var(--gu-border);
-  border-radius: var(--gu-radius-control);
-  background: none;
-  color: var(--gu-muted-foreground);
-  font: 400 11.5px/1 var(--gu-font-mono);
-  font-variant-ligatures: none;
-  cursor: pointer;
-}
-
-.st-pick b {
-  color: var(--gu-foreground);
-  font-weight: 400;
-}
-
-.st-pick:hover,
-.st-pick-on {
-  border-color: var(--gu-border-strong);
-  color: var(--gu-foreground);
-}
-
-.st-pick-on {
-  background: var(--gu-selected);
-}
-
-.st-pick:focus-visible {
-  outline: var(--gu-focus-width) solid var(--gu-ring);
-  outline-offset: var(--gu-focus-offset);
+/* Restore to a point in time: the epoch, the backups to pick it from, the action */
+.st-epoch-form {
+  max-width: 520px;
 }
 
 /* Danger zone */

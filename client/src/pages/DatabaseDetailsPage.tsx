@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
-import { Button, DataTable, Page, PageSection, StateNote, type DataColumn } from "@grafeo-db/ui";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import { Button, Choice, DataTable, Field, NumberInput, Page, PageSection, StateNote, type DataColumn } from "@grafeo-db/ui";
 import { api, GrafeoApiError } from "../api/client";
 import type { BackupEntry, SectionTierInfo } from "../types/api";
 import { useServer, type Loaded } from "../context/ServerContext";
@@ -440,18 +440,27 @@ function DatabaseDetails({ name }: { name: string }) {
           title="Restore to a point in time"
           description={`Replays the backup chain up to an epoch. The current state of ${name} is replaced.`}
         >
-          <div className="gu-field">
-            <label htmlFor="st-epoch">Epoch</label>
-            <div className="st-field-row">
-              <input
-                id="st-epoch"
-                className="gu-input st-epoch"
-                type="number"
-                min={0}
-                max={reach}
-                value={epochText}
-                onChange={(e) => setEpochInput(e.target.value)}
-              />
+          <div className="gu-panel-form st-epoch-form">
+            <Field
+              label="Epoch"
+              hint={`Backups reach epoch ${fmt(reach)}${
+                currentEpoch === undefined
+                  ? "."
+                  : `; the database is at ${fmt(currentEpoch)}${currentEpoch > reach ? ". Later changes are in no backup yet." : "."}`
+              }`}
+            >
+              <NumberInput value={epochText} onChange={setEpochInput} min={0} max={reach} />
+            </Field>
+            <Choice
+              label="Backups"
+              value={fullBackups.find((b) => b.end_epoch === epoch && epochText.trim() !== "")?.filename ?? null}
+              options={fullBackups.map((b) => ({ id: b.filename, name: backupName(b), detail: `${b.kind} · e${fmt(b.end_epoch)}` }))}
+              onChange={(filename) => {
+                const picked = fullBackups.find((b) => b.filename === filename);
+                if (picked) setEpochInput(String(picked.end_epoch));
+              }}
+            />
+            <div className="gu-panel-actions">
               <Button
                 disabled={!epochValid || epochBusy}
                 onClick={() =>
@@ -483,31 +492,6 @@ function DatabaseDetails({ name }: { name: string }) {
               >
                 {epochBusy ? "Restoring…" : epochValid ? `Restore to epoch ${fmt(epoch)}` : "Restore to epoch"}
               </Button>
-            </div>
-            <span className="st-hint">
-              Backups reach epoch <span className="st-num">{fmt(reach)}</span>
-              {currentEpoch !== undefined ? (
-                <>
-                  ; the database is at <span className="st-num">{fmt(currentEpoch)}</span>
-                  {currentEpoch > reach ? ". Later changes are in no backup yet." : "."}
-                </>
-              ) : (
-                "."
-              )}
-            </span>
-            <div className="st-picks">
-              {fullBackups.map((b) => (
-                <button
-                  type="button"
-                  key={b.filename}
-                  className={b.end_epoch === epoch ? "st-pick st-pick-on" : "st-pick"}
-                  aria-pressed={b.end_epoch === epoch}
-                  onClick={() => setEpochInput(String(b.end_epoch))}
-                >
-                  <b>{backupName(b)}</b>
-                  {b.kind} · e{fmt(b.end_epoch)}
-                </button>
-              ))}
             </div>
           </div>
         </PageSection>
@@ -587,12 +571,11 @@ function DatabaseDetails({ name }: { name: string }) {
 }
 
 function DatabasesCrumb({ name }: { name: string }) {
-  const navigate = useNavigate();
   return (
     <>
-      <button type="button" className="st-link-button" onClick={() => navigate("/databases")}>
+      <Link className="st-link" to="/databases">
         Databases
-      </button>
+      </Link>
       <span>/</span>
       <span>{name}</span>
     </>
