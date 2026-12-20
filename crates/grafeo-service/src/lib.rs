@@ -134,15 +134,16 @@ impl ServiceState {
     /// store when one is configured (a corrupt `tokens.json` is a start-up
     /// error, not a panic).
     pub fn try_new(config: &ServiceConfig) -> Result<Self, error::ServiceError> {
-        #[allow(unused_mut)]
-        let mut databases = DatabaseManager::try_new(config.data_dir.as_deref(), config.read_only)?;
-
-        // Enable CDC on all databases when running as a replication primary,
+        // A replication primary opens every database with change capture on,
         // so that mutations produce change events for replicas to consume.
         #[cfg(feature = "replication")]
-        if config.replication_mode.is_primary() {
-            databases.set_cdc_enabled(true);
-        }
+        let databases = if config.replication_mode.is_primary() {
+            DatabaseManager::try_new_with_cdc(config.data_dir.as_deref(), config.read_only)?
+        } else {
+            DatabaseManager::try_new(config.data_dir.as_deref(), config.read_only)?
+        };
+        #[cfg(not(feature = "replication"))]
+        let databases = DatabaseManager::try_new(config.data_dir.as_deref(), config.read_only)?;
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -226,9 +227,23 @@ impl ServiceState {
 
     /// Creates an in-memory service state (for tests and ephemeral use).
     pub fn new_in_memory(session_ttl: u64) -> Self {
+        Self::in_memory(DatabaseManager::new(None, false), session_ttl)
+    }
+
+    /// As [`new_in_memory`](Self::new_in_memory), with every database
+    /// capturing changes from its open on, as a replication primary opens
+    /// them (for tests).
+    #[cfg(feature = "cdc")]
+    pub fn new_in_memory_with_cdc(session_ttl: u64) -> Self {
+        let databases =
+            DatabaseManager::try_new_with_cdc(None, false).unwrap_or_else(|e| panic!("{e}"));
+        Self::in_memory(databases, session_ttl)
+    }
+
+    fn in_memory(databases: DatabaseManager, session_ttl: u64) -> Self {
         Self {
             inner: Arc::new(Inner {
-                databases: DatabaseManager::new(None, false),
+                databases,
                 sessions: SessionRegistry::new(),
                 metrics: Metrics::new(),
                 rate_limiter: RateLimiter::new(0, Duration::from_secs(60)),

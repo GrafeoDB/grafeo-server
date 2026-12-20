@@ -954,9 +954,7 @@ mod tests {
     use crate::database::DatabaseManager;
 
     fn make_manager() -> DatabaseManager {
-        let mut mgr = DatabaseManager::new(None, false);
-        mgr.set_cdc_enabled(true);
-        mgr
+        DatabaseManager::try_new_with_cdc(None, false).unwrap()
     }
 
     #[test]

@@ -226,15 +226,14 @@ mod tests {
 
     use super::*;
 
+    /// An in-memory state whose databases capture changes from their open
+    /// on, as on a replication primary.
     fn cdc_state() -> AppState {
-        let state = AppState::new_in_memory(300);
-        state
-            .databases()
-            .get("default")
-            .unwrap()
-            .db()
-            .set_cdc_enabled(true);
-        state
+        AppState::new(
+            grafeo_service::ServiceState::new_in_memory_with_cdc(300),
+            vec![],
+            grafeo_service::types::EnabledFeatures::default(),
+        )
     }
 
     async fn next_item(stream: &mut (impl Stream<Item = StreamItem> + Unpin)) -> StreamItem {
@@ -399,8 +398,8 @@ mod tests {
 
         // A restore puts another instance, with another history, under the
         // name before the second page.
-        let replacement = GrafeoDB::new_in_memory();
-        replacement.set_cdc_enabled(true);
+        let replacement =
+            GrafeoDB::with_config(grafeo_engine::Config::in_memory().with_cdc()).unwrap();
         for _ in 0..3 {
             replacement.create_node(&["New"]).unwrap();
         }
@@ -426,7 +425,8 @@ mod tests {
     #[tokio::test]
     async fn a_failed_history_pull_ends_the_stream_with_an_error() {
         let state = cdc_state();
-        let db = state.databases().get("default").unwrap().db();
+        let entry = state.databases().get("default").unwrap();
+        let db = entry.db();
         db.create_node(&["Old"]).unwrap();
         let first = history_page(&state, "default", 0).await.unwrap();
         let mut stream = Box::pin(change_stream(
@@ -438,11 +438,11 @@ mod tests {
         ));
         assert_eq!(change_label(next_item(&mut stream).await), "Old");
 
-        // The pull after the last page fails: CDC is off now.
-        db.set_cdc_enabled(false);
+        // The pull after the last page fails: a restore has begun.
+        assert!(entry.set_restoring());
         match next_item(&mut stream).await {
             StreamItem::Error(message) => {
-                assert!(message.contains("CDC is not enabled"), "{message}");
+                assert!(message.contains("being restored"), "{message}");
             }
             other => panic!("expected a failure, got {other:?}"),
         }
@@ -464,7 +464,6 @@ mod tests {
             })
             .unwrap();
         let db = state.databases().get("gone").unwrap().db();
-        db.set_cdc_enabled(true);
         db.create_node(&["Old"]).unwrap();
 
         let first = history_page(&state, "gone", 0).await.unwrap();

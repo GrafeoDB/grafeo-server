@@ -5847,8 +5847,8 @@ async fn websocket_subscription_ends_when_its_database_is_dropped() {
             schema_filename: None,
         })
         .unwrap();
+    // A primary opens it with CDC on.
     let db = state.databases().get("gone").unwrap().db();
-    db.set_cdc_enabled(true);
     let base = spawn_server_from_state(state.clone()).await;
     let ws_url = base.replace("http://", "ws://") + "/ws";
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
@@ -7676,12 +7676,16 @@ async fn auth_sync_endpoints_check_role_and_database_scope() {
             ),
         ],
     );
+    // Sync needs CDC, which a database takes at its open: put one opened
+    // with it under the name, as a restore does.
     service
         .databases()
         .get("default")
         .unwrap()
-        .db()
-        .set_cdc_enabled(true);
+        .swap_db(std::sync::Arc::new(
+            grafeo_engine::GrafeoDB::with_config(grafeo_engine::Config::in_memory().with_cdc())
+                .unwrap(),
+        ));
     let base = spawn_server_from_state(grafeo_server::AppState::new(
         service,
         vec![],

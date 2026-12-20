@@ -334,9 +334,7 @@ mod tests {
 
     /// An in-memory primary whose default database records CDC.
     fn primary() -> ServiceState {
-        let state = ServiceState::new_in_memory(300);
-        default_db(&state).set_cdc_enabled(true);
-        state
+        ServiceState::new_in_memory_with_cdc(300)
     }
 
     fn default_db(state: &ServiceState) -> std::sync::Arc<grafeo_engine::GrafeoDB> {

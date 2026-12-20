@@ -478,15 +478,51 @@ impl DatabaseManager {
     /// [`ServiceError::Unavailable`] for a read-only data directory without a
     /// default database.
     pub fn try_new(data_dir: Option<&str>, read_only: bool) -> Result<Self, ServiceError> {
-        let mgr = Self {
+        Self::empty(data_dir, read_only).open_all()
+    }
+
+    /// As [`try_new`](Self::try_new), for a replication primary: every
+    /// database it opens or creates captures changes for replicas
+    /// (`Config::with_cdc`) for as long as it is open; nothing is stored, so
+    /// a server started again as a non-primary captures nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_new`](Self::try_new).
+    #[cfg(feature = "cdc")]
+    pub fn try_new_with_cdc(data_dir: Option<&str>, read_only: bool) -> Result<Self, ServiceError> {
+        Self {
+            cdc_enabled: true,
+            ..Self::empty(data_dir, read_only)
+        }
+        .open_all()
+    }
+
+    /// A manager that holds no database yet.
+    fn empty(data_dir: Option<&str>, read_only: bool) -> Self {
+        Self {
             databases: DashMap::new(),
             creating: DashSet::new(),
             data_dir: data_dir.map(PathBuf::from),
             read_only,
             #[cfg(feature = "cdc")]
             cdc_enabled: false,
-        };
+        }
+    }
 
+    /// `config` with change capture on when this manager is a replication
+    /// primary's.
+    fn capture(&self, config: Config) -> Config {
+        #[cfg(feature = "cdc")]
+        if self.cdc_enabled {
+            return config.with_cdc();
+        }
+        config
+    }
+
+    /// Opens the databases of the data directory, and the default database.
+    fn open_all(self) -> Result<Self, ServiceError> {
+        let mgr = self;
         if let Some(ref dir) = mgr.data_dir {
             std::fs::create_dir_all(dir).expect("failed to create data directory");
 
@@ -621,8 +657,8 @@ impl DatabaseManager {
                     .expect("failed to create default db directory");
                 let db_path = default_dir.join("data.grafeo");
                 tracing::info!("Creating default persistent database");
-                let db =
-                    GrafeoDB::open(db_path.to_str().unwrap()).expect("failed to create default db");
+                let db = GrafeoDB::with_config(mgr.capture(Config::persistent(&db_path)))
+                    .expect("failed to create default db");
                 mgr.databases.insert(
                     "default".to_string(),
                     Arc::new(DatabaseEntry::new(
@@ -640,25 +676,16 @@ impl DatabaseManager {
             mgr.databases.insert(
                 "default".to_string(),
                 Arc::new(DatabaseEntry::new(
-                    Arc::new(GrafeoDB::new_in_memory()),
+                    Arc::new(
+                        GrafeoDB::with_config(mgr.capture(Config::in_memory()))
+                            .expect("failed to create default db"),
+                    ),
                     DatabaseMetadata::default(),
                 )),
             );
         }
 
         Ok(mgr)
-    }
-
-    /// Enables or disables CDC on all current databases and future ones.
-    ///
-    /// Called by `ServiceState` when the server is configured as a replication
-    /// primary, so that all mutations generate CDC events for replicas to consume.
-    #[cfg(feature = "cdc")]
-    pub fn set_cdc_enabled(&mut self, enabled: bool) {
-        self.cdc_enabled = enabled;
-        for entry in &self.databases {
-            entry.value().db().set_cdc_enabled(enabled);
-        }
     }
 
     /// Returns a clone of the `Arc<DatabaseEntry>` for the given database name.
@@ -707,13 +734,7 @@ impl DatabaseManager {
         let (config, metadata) = self.stored_config(db_file)?;
         // A reopened database keeps change capture on a replication primary,
         // as `create` does for a new one.
-        #[cfg(feature = "cdc")]
-        let config = if self.cdc_enabled {
-            config.with_cdc()
-        } else {
-            config
-        };
-        Ok((config, metadata))
+        Ok((self.capture(config), metadata))
     }
 
     /// [`Self::reopen_config`] without the server-wide settings.
@@ -913,10 +934,11 @@ impl DatabaseManager {
                 Some(dir.join(name.as_str()))
             }
         };
-        let base = match &db_dir {
+        // A replication primary's new database captures changes from its first commit.
+        let base = self.capture(match &db_dir {
             Some(dir) => Config::persistent(dir.join("data.grafeo")),
             None => Config::in_memory(),
-        };
+        });
         validate_spillable_sections(&resolved)?;
         let config = configure(base, req.database_type, &resolved)?;
         if req.options.threads.is_some() {
@@ -1014,13 +1036,6 @@ impl DatabaseManager {
                 }
                 return Err(e);
             }
-        }
-
-        // If CDC is enabled (replication primary), activate it on this database
-        // so mutations produce change events for replicas.
-        #[cfg(feature = "cdc")]
-        if self.cdc_enabled {
-            db.set_cdc_enabled(true);
         }
 
         let metadata = metadata_for(req.database_type, req.storage_mode, &resolved);
@@ -2322,11 +2337,85 @@ mod tests {
     #[test]
     fn reopen_config_keeps_cdc_on_a_primary() {
         let dir = tempfile::tempdir().unwrap();
-        let mut mgr = DatabaseManager::new(Some(dir.path().to_str().unwrap()), false);
+        let path = dir.path().to_str().unwrap();
         let db_file = dir.path().join("default").join("data.grafeo");
+        let mgr = DatabaseManager::new(Some(path), false);
         assert!(!mgr.reopen_config(&db_file).unwrap().0.cdc_enabled());
-        mgr.set_cdc_enabled(true);
+        drop(mgr);
+        let mgr = DatabaseManager::try_new_with_cdc(Some(path), false).unwrap();
         assert!(mgr.reopen_config(&db_file).unwrap().0.cdc_enabled());
+    }
+
+    /// A replication primary's databases capture changes: the default, one
+    /// opened from the data directory and one created; a non-primary's don't.
+    #[cfg(feature = "cdc")]
+    #[test]
+    fn a_primary_captures_on_every_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let request = |name: &str, storage_mode| CreateDatabaseRequest {
+            name: name.to_string(),
+            database_type: DatabaseType::Lpg,
+            storage_mode,
+            options: DatabaseOptions::default(),
+            schema_file: None,
+            schema_filename: None,
+        };
+        let capturing = |mgr: &DatabaseManager| {
+            let mut names: Vec<(String, bool)> = mgr
+                .databases
+                .iter()
+                .map(|entry| (entry.key().clone(), entry.value().db().is_cdc_enabled()))
+                .collect();
+            names.sort();
+            names
+        };
+
+        let plain = DatabaseManager::new(Some(path), false);
+        plain
+            .create(&request("opened", StorageMode::Persistent))
+            .unwrap();
+        plain
+            .create(&request("fresh", StorageMode::InMemory))
+            .unwrap();
+        assert_eq!(
+            capturing(&plain),
+            [
+                ("default".to_string(), false),
+                ("fresh".to_string(), false),
+                ("opened".to_string(), false),
+            ]
+        );
+        drop(plain);
+
+        let primary = DatabaseManager::try_new_with_cdc(Some(path), false).unwrap();
+        primary
+            .create(&request("created", StorageMode::Persistent))
+            .unwrap();
+        primary
+            .create(&request("fresh", StorageMode::InMemory))
+            .unwrap();
+        assert_eq!(
+            capturing(&primary),
+            [
+                ("created".to_string(), true),
+                ("default".to_string(), true),
+                ("fresh".to_string(), true),
+                ("opened".to_string(), true),
+            ]
+        );
+        drop(primary);
+
+        // Nothing is stored: started again as a non-primary, none captures.
+        let plain = DatabaseManager::new(Some(path), false);
+        assert!(
+            capturing(&plain).iter().all(|(_, on)| !on),
+            "{:?}",
+            capturing(&plain)
+        );
+
+        let in_memory = DatabaseManager::try_new_with_cdc(None, false).unwrap();
+        assert_eq!(capturing(&in_memory), [("default".to_string(), true)]);
     }
 
     #[cfg(all(feature = "wal", feature = "vector-index"))]
