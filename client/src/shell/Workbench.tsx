@@ -12,16 +12,17 @@ import {
   ResultsPanel,
   ResultsTable,
   Select,
+  SelectionBar,
   StateNote,
   TextInput,
   ViewSwitch,
   locationOf,
-  type Dimension,
   type LayoutName,
   type QueryResult,
 } from "@grafeo-db/ui";
 import { useServer } from "../context/ServerContext";
 import { useWorkbench } from "../context/WorkbenchContext";
+import type { Explorer } from "./explorer";
 
 /** The editor, with Ctrl+Up and Ctrl+Down stepping through the history. */
 export function EditorArea() {
@@ -104,41 +105,43 @@ const LAYOUTS: { value: LayoutName; label: string }[] = [
   { value: "circle", label: "Circle" },
 ];
 
-/** The graph in 2D, 2.5D or 3D, or another view of the result, with the floating view switch. */
-export function MainArea() {
+/**
+ * The graph in 2D, 2.5D or 3D, or another view of the result, with the floating view switch. The graph shows the
+ * working set: the result as expand, remove and keep only left it, with the selection bar beside the layout.
+ */
+export function MainArea({ explorer }: { explorer: Explorer }) {
   const wb = useWorkbench();
   const { result, running, mainView } = wb;
-  const [dimension, setDimension] = useState<Dimension>("2d");
+  const { ws, keys, stage, dimension, setDimension, querySelection } = explorer;
   const [layout, setLayout] = useState<LayoutName>("classic");
   let body: ReactNode;
   if (mainView === "graph" || !result || running) {
     const tools = (
-      <Select
-        size="sm"
-        aria-label="Layout"
-        options={LAYOUTS}
-        value={layout}
-        onChange={(next) => setLayout(next as LayoutName)}
-      />
+      <>
+        <Select
+          size="sm"
+          aria-label="Layout"
+          options={LAYOUTS}
+          value={layout}
+          onChange={(next) => setLayout(next as LayoutName)}
+        />
+        <SelectionBar workingSet={ws} onQuerySelection={querySelection} />
+      </>
     );
-    // Nodes with a point property are drawn where they are: on a map in 2D, on the globe in 3D
+    // Nodes with a point property are drawn where they are: on a map in 2D, on the globe in 3D. The stage element is
+    // where the stage's keys work, and takes focus after an undo in 3D.
     body = (
-      <GraphStage
-        result={result}
-        dimension={dimension}
-        onDimensionChange={setDimension}
-        layout={layout}
-        positionOf={locationOf}
-        view={{
-          running,
-          error: wb.error,
-          refused: wb.refused,
-          selectedId: wb.selectedId,
-          onSelect: wb.setSelectedId,
-          tools,
-        }}
-        view3d={{ running, error: wb.error, selectedId: wb.selectedId, onSelect: wb.setSelectedId, tools }}
-      />
+      <div ref={stage} className="st-stage" tabIndex={-1}>
+        <GraphStage
+          result={ws.result}
+          dimension={dimension}
+          onDimensionChange={setDimension}
+          layout={layout}
+          positionOf={locationOf}
+          view={{ ...ws.view, ...keys.view, running, error: wb.error, refused: wb.refused, tools }}
+          view3d={{ ...ws.view3d, ...keys.view3d, running, error: wb.error, tools }}
+        />
+      </div>
     );
   } else if (mainView === "table") {
     // The results panel is hidden while the main area shows the table, so the copies come here
@@ -147,7 +150,7 @@ export function MainArea() {
         <div className="st-main-copy">
           <CopyResults result={result} json={serverJson(result, wb.rawRows)} />
         </div>
-        <ResultsTable result={result} onSelect={wb.setSelectedId} />
+        <ResultsTable result={result} onSelect={ws.select} />
       </>
     );
   } else if (mainView === "json") {
@@ -164,20 +167,16 @@ export function MainArea() {
   );
 }
 
-export function InspectorArea() {
+/** One item, or with a multi-selection its summary; a node's details offer the working set's actions. */
+export function InspectorArea({ explorer }: { explorer: Explorer }) {
   const wb = useWorkbench();
-  return (
-    <Inspector
-      result={wb.running ? null : wb.result}
-      selectedId={wb.selectedId}
-      onSelect={wb.setSelectedId}
-      refused={wb.refused}
-    />
-  );
+  const { inspector } = explorer.ws;
+  return <Inspector {...inspector} result={wb.running ? null : inspector.result} refused={wb.refused} />;
 }
 
-export function ResultsArea() {
+export function ResultsArea({ explorer }: { explorer: Explorer }) {
   const wb = useWorkbench();
+  const { ws } = explorer;
   if (wb.running) return <StateNote kind="running" />;
   if (wb.refused) return <StateNote kind={wb.refused} />;
   if (wb.error) return <StateNote kind="error" message={wb.error} />;
@@ -190,7 +189,7 @@ export function ResultsArea() {
       // The main area shows the table itself; the panel then keeps only its warnings line
       hidden={wb.mainView === "table"}
       json={serverJson(wb.result, wb.rawRows)}
-      onSelect={wb.setSelectedId}
+      onSelect={ws.select}
     />
   );
 }

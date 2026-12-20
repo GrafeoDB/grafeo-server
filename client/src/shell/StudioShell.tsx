@@ -8,10 +8,12 @@ import {
   TopBar,
   FORBIDDEN_NOTE,
   UNAUTHENTICATED_NOTE,
+  selectedText,
   type Shortcut,
 } from "@grafeo-db/ui";
 import { useServer } from "../context/ServerContext";
 import { useWorkbench } from "../context/WorkbenchContext";
+import { CHARACTER_KEYS, useExplorer, type Explorer } from "./explorer";
 import StudioSidebar from "./StudioSidebar";
 import { EditorArea, InspectorArea, MainArea, ResultsArea } from "./Workbench";
 import { languageName, modelName, resultLine } from "./format";
@@ -31,8 +33,9 @@ const REFUSED_SHORT = {
   forbidden: FORBIDDEN_NOTE.split(".")[0],
 };
 
-function StudioStatus() {
+function StudioStatus({ explorer }: { explorer: Explorer }) {
   const { reachable, activeModel } = useServer();
+  const { ws } = explorer;
   const wb = useWorkbench();
   let state;
   if (reachable === false) state = <StatusItem tone="error">Server unreachable</StatusItem>;
@@ -51,7 +54,9 @@ function StudioStatus() {
       }
       end={
         <>
-          {wb.result && !wb.running ? <StatusItem>{resultLine(wb.result)}</StatusItem> : null}
+          {ws.selection.nodes.length >= 2 ? <StatusItem>{selectedText(ws.selection.nodes.length)}</StatusItem> : null}
+          {/* What the graph shows, after expand, remove and keep only */}
+          {ws.result && !wb.running ? <StatusItem>{resultLine(ws.result)}</StatusItem> : null}
           <StatusItem>{window.location.host}</StatusItem>
         </>
       }
@@ -68,6 +73,7 @@ export default function StudioShell() {
   const navigate = useNavigate();
   const { health } = useServer();
   const wb = useWorkbench();
+  const explorer = useExplorer();
   const onWorkbench = pathname === "/";
 
   const top = (
@@ -90,7 +96,7 @@ export default function StudioShell() {
           }}
         />
       }
-      help={<ShortcutHelp shortcuts={SHORTCUTS} />}
+      help={<ShortcutHelp shortcuts={[...SHORTCUTS, ...explorer.keys.shortcuts]} characterKeys={CHARACTER_KEYS} />}
     />
   );
 
@@ -103,12 +109,12 @@ export default function StudioShell() {
       sidebar={<StudioSidebar />}
       page={onWorkbench ? undefined : <Outlet />}
       editor={<EditorArea />}
-      main={<MainArea />}
-      inspector={<InspectorArea />}
-      inspectorOpen={wb.selectedId !== null && wb.result !== null && !wb.running}
-      onInspectorClose={() => wb.setSelectedId(null)}
-      results={<ResultsArea />}
-      status={<StudioStatus />}
+      main={<MainArea explorer={explorer} />}
+      inspector={<InspectorArea explorer={explorer} />}
+      inspectorOpen={explorer.ws.hasSelection && wb.result !== null && !wb.running}
+      onInspectorClose={explorer.ws.clear}
+      results={<ResultsArea explorer={explorer} />}
+      status={<StudioStatus explorer={explorer} />}
     />
   );
 }

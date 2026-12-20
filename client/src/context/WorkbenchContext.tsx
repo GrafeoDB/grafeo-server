@@ -47,8 +47,6 @@ export interface WorkbenchContextValue {
   /** The database and language of the last run, for the status bar. */
   lastRun: { database: string; language: LanguageId } | null;
 
-  selectedId: string | null;
-  setSelectedId(id: string | null): void;
   mainView: MainView;
   setMainView(view: MainView): void;
   resultsCollapsed: boolean;
@@ -149,7 +147,6 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [refused, setRefused] = useState<Refusal | undefined>();
   const [lastRun, setLastRun] = useState<WorkbenchContextValue["lastRun"]>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [mainView, setMainView] = useState<MainView>("graph");
   const [resultsCollapsed, setResultsCollapsed] = useState(false);
   const [history, setHistory] = useState<HistoryEntry[]>(() => readJson(HISTORY_KEY, [], isHistory));
@@ -304,7 +301,6 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
           refreshSchema();
           refreshDatabases();
         }
-        setSelectedId(null);
         if (explain) setMainView("plan");
         else if (mainView === "plan") setMainView("graph");
       } catch (err) {
@@ -312,7 +308,6 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
         // A failed or refused run drops the old result, so nothing stale stays on screen.
         setResult(null);
         setRaw(null);
-        setSelectedId(null);
         const kind = refusedKind(err);
         if (kind) setRefused(kind);
         else setError(err instanceof GrafeoApiError ? err.detail : err instanceof Error ? err.message : String(err));
@@ -387,7 +382,6 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     setRunning(false);
     setResult(null);
     setRaw(null);
-    setSelectedId(null);
     setError(null);
     setRefused(undefined);
   }
@@ -413,8 +407,6 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       error,
       refused,
       lastRun,
-      selectedId,
-      setSelectedId,
       mainView,
       setMainView,
       resultsCollapsed,
@@ -428,7 +420,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     }),
     [
       tabState.tabs, activeTab, text, setText, selectTab, addTab, closeTab, renameTab, language, languages, setLanguage, run,
-      explainFn, running, result, raw, error, refused, lastRun, selectedId, mainView, resultsCollapsed, history,
+      explainFn, running, result, raw, error, refused, lastRun, mainView, resultsCollapsed, history,
       historyStep, saved, saveQuery, removeSaved, openQuery,
     ],
   );
