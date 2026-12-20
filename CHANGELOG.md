@@ -4,7 +4,7 @@ All notable changes to grafeo-server, the Grafeo graph database server (HTTP, GW
 
 ## [0.6.4] - Unreleased
 
-Points release: on grafeo 0.6.4, points travel over HTTP, GWP and Bolt, a TIMESTAMP reads as a date and time on every protocol, and HTTP query responses list the statement's warnings. HTTP query parameters are now plain JSON with grafeo's tags, so a client that sent the engine's serde form (`{"Int64": 30}`) sends `30`; HTTP results write every value as grafeo's bindings do, so a client that read the TIMESTAMP text, `$datetime`, byte arrays, `{nodes, edges}` paths, the counters' `$value` or a SPARQL term as a plain value reads the tags listed under Changed. Queries that grafeo 0.6.4 refuses or answers differently are listed in its changelog, and a Studio behind a proxy that rewrites `Host` needs its public name in `--trusted-hosts` (see Security).
+Points and Studio release: on grafeo 0.6.4, points travel over HTTP, GWP and Bolt, a TIMESTAMP reads as a date and time on every protocol, and HTTP query responses list the statement's warnings; the Studio moves to @grafeo-db/ui 0.6.0, with the graph in 2D, 2.5D and 3D and located nodes on a map. HTTP query parameters are now plain JSON with grafeo's tags, so a client that sent the engine's serde form (`{"Int64": 30}`) sends `30`; HTTP results write every value as grafeo's bindings do, so a client that read the TIMESTAMP text, `$datetime`, byte arrays, `{nodes, edges}` paths, the counters' `$value` or a SPARQL term as a plain value reads the tags listed under Changed. Queries that grafeo 0.6.4 refuses or answers differently are listed in its changelog, and a Studio behind a proxy that rewrites `Host` needs its public name in `--trusted-hosts` (see Security).
 
 ### Added
 
@@ -13,6 +13,10 @@ Points release: on grafeo 0.6.4, points travel over HTTP, GWP and Bolt, a TIMEST
 - **HTTP query responses list their warnings**: `warnings` holds `{code, kind, message}` for each warning the statement raised, as grafeo gives them (GQLSTATUS class `01`, `kind` `deprecation` or `notice`), ordered by code, and is empty when there are none; also per statement in `/batch` and over the WebSocket.
 - **The Studio loads compressed and from the browser's cache**: its files go out gzip-compressed, which takes its scripts and stylesheet to about a third of their size, each with an `etag`; the hashed files under `/studio/assets/` are cached for a year (`immutable`) and `index.html` is checked on every load (`no-cache`), so a reload of an unchanged Studio moves only a 304 for `index.html`.
 - **`/health` says how logins are checked**: `auth.credentials` is true when the server checks credentials, and `auth.token_store` when it keeps API tokens (`/admin/tokens`).
+- **The Studio draws the graph in 2D, 2.5D and 3D**: a switch on the graph picks the dimension (2.5D puts a type on a lower layer, drawn faint), and a Layout picker beside it offers Classic, Kosmeo, Tree, Radial, Layered and Circle, kept across a switch.
+- **The Studio puts located nodes on a map**: nodes with a point property are drawn where they are, on a map in 2D and on a globe in 3D, with the other nodes laid out around them. Points show as coordinates (`52.3676, 4.9041`) and TIMESTAMP values as ISO 8601 text in UTC in the table and the inspector; the JSON view keeps the server's tags.
+- **The Studio shows a query's warnings**: above the results, each with its message and GQLSTATUS code (`01X02`).
+- **The Studio ships its third-party notices**: `/studio/licenses/THIRD-PARTY.txt` holds the licence of each of the 35 packages its JavaScript is built from, written at build time beside the font licences.
 
 ### Changed
 
@@ -33,6 +37,8 @@ Requests that ran on 0.6.3 and now fail or answer differently.
 - **A search error keeps its status**: `/search/vector`, `/search/text` and `/search/hybrid` answered every engine error with a 400, and GWP's search calls every error with `NOT_FOUND`; an engine error now answers as it does for a query (503 on a database that is being restored, 500 for an internal error), and over GWP with the matching gRPC status (`UNAVAILABLE`, `INTERNAL`, `INVALID_ARGUMENT`).
 - **A timeout and an unavailable database have their own codes on GWP and Bolt**: over GWP a statement or a commit on a database that is closed or being restored fails with GQLSTATUS `08I01` (gRPC `UNAVAILABLE`) and a timeout with `25I03` (gRPC `DEADLINE_EXCEEDED`), where both were `42001` or a plain transaction error; over Bolt a timeout is `Neo.ClientError.Transaction.TransactionTimedOut`, where it was `Neo.ClientError.Statement.SyntaxError`.
 - **Bolt 5.7 drivers see the right GQLSTATUS**: the server now speaks Bolt 5.6 and 5.7 and sends a FAILURE's `gql_status`, so a Bolt 5.7 driver (the Python driver 6.x) shows `42001` for a syntax error, `25N11` for a write conflict and `08N09` for an unavailable database, where it showed `50N42` for every error.
+- **The Studio says what did not load, and why**: the New database dialog says when the server's options did not load, where it offered LPG and RDF in memory without a word; the Databases page names a database whose sizes failed, and the sidebar gives the reason the database list or the schema did not load. On a database's page a storage tiers failure is an alert and a refused write-ahead log a note, where the first read as a status and the second as part of the failure alert.
+- **The Studio's favicon is 2.9 KB**: a 32 px PNG, in place of the 126 KB one.
 
 ### Security
 
@@ -44,6 +50,7 @@ Requests that ran on 0.6.3 and now fail or answer differently.
 - **grafeo-engine and grafeo-common 0.6.4** (pinned `=0.6.4`, from 0.6.3): points and query warnings; `||` with a value that is not a string raises `22G12`, a value where a pattern needs a node fails with `GRAFEO-Q002`, and a result larger than the query memory limit fails with `GRAFEO-S001`. See the engine's [0.6.4 changelog](https://github.com/GrafeoDB/grafeo/blob/main/CHANGELOG.md) for every change.
 - **gwp 0.5.2** (requires `0.5.2`, from 0.5.0): GQLSTATUS `08I01` for an unavailable database and `25I03` for a timeout.
 - **boltr 0.5** (requires `0.5`, from 0.4): Bolt 5.6 and 5.7, a FAILURE's `gql_status`, and Neo4j's status codes as constants.
+- **@grafeo-db/ui 0.6.0** (Studio, from 0.2.1): the Studio's forms, selects and dialogs are the package's parts on UI SDK, its graphs are laid out by kosmeo 0.4 in place of ForceAtlas2, and a confirmation is an alert dialog that only its answer or Escape closes. `client/dist` grows from about 1 MB to 10.2 MB, most of it kosmeo's WebAssembly layout engine and its JavaScript fallback, which load only when a graph is drawn.
 
 ## [0.6.3] - 2026-11-15
 
