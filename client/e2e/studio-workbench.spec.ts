@@ -1,5 +1,5 @@
 import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, expect, type Page } from "@playwright/test";
 import { startServer, type RunningServer } from "./server";
@@ -384,4 +384,223 @@ test("results copy as JSON, as the server sent them, also from the table view", 
   await page.getByRole("radio", { name: "Table" }).click();
   await expect(page.locator(".st-main-copy").getByRole("button", { name: "Copy JSON" })).toBeVisible();
   await expect(page.locator(".st-main-copy").getByRole("button", { name: "Copy CSV" })).toBeVisible();
+});
+
+/** Answers the page's `method` requests to `url` with a 500 and the server's `detail`. */
+function failWith(page: Page, url: string, detail: string, method = "GET") {
+  return page.route(url, (route) =>
+    route.request().method() !== method
+      ? route.fallback()
+      : route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "internal", detail }) }),
+  );
+}
+
+/** A server that keeps its databases and backups on disk, without authentication unless asked. */
+async function startPersistent(auth: Parameters<typeof startServer>[0] = { kind: "none" }, host?: string) {
+  const dir = mkdtempSync(join(tmpdir(), "grafeo-e2e-"));
+  server = await startServer(auth, ["--data-dir", join(dir, "data"), "--backup-dir", join(dir, "backups")], host);
+  return server;
+}
+
+test("the new database dialog works by keyboard", async ({ page }) => {
+  await open(page, "/studio/databases");
+  await page.getByRole("button", { name: "New database" }).click();
+  const dialog = page.getByRole("dialog", { name: "New database" });
+  const name = dialog.getByLabel("Name");
+  await expect(name).toBeFocused();
+  await page.keyboard.type("hooli");
+  // Tab to the fold, Enter opens it, Tab to the type: the kit's select opens on Enter and picks with the arrows
+  await page.keyboard.press("Tab");
+  await expect(dialog.getByRole("button", { name: "More options" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Tab");
+  const type = dialog.getByRole("combobox", { name: "Type" });
+  await expect(type).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("option", { name: /^RDF/ })).toBeVisible();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(type).toHaveText(/RDF/);
+  // Escape closes an open list and leaves the dialog open
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("option", { name: /^LPG/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("option", { name: /^LPG/ })).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+  // Space toggles a checkbox
+  const backward = dialog.getByRole("checkbox", { name: "Backward edges" });
+  await backward.focus();
+  await page.keyboard.press("Space");
+  await expect(backward).not.toBeChecked();
+  // Enter in a field submits the dialog
+  await name.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("heading", { name: /hooli/, level: 1 })).toContainText("RDF");
+});
+
+test("a token's role and databases are picked by keyboard", async ({ browser }) => {
+  server = await startPersistent({ kind: "basic", user: "admin", password: "secret" });
+  const context = await browser.newContext({ httpCredentials: { username: "admin", password: "secret" } });
+  const page = await context.newPage();
+  await open(page, "/studio/tokens");
+  await page.getByRole("button", { name: "New token" }).click();
+  const dialog = page.getByRole("dialog", { name: "New token" });
+  await expect(dialog.getByLabel("Name")).toBeFocused();
+  await page.keyboard.type("ci-pipeline");
+  await page.keyboard.press("Tab");
+  await expect(dialog.getByRole("combobox", { name: "Role" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(dialog.getByRole("combobox", { name: "Role" })).toHaveText(/read-write/);
+  await page.keyboard.press("Tab");
+  await expect(dialog.getByRole("checkbox", { name: "default" })).toBeFocused();
+  await page.keyboard.press("Space");
+  await dialog.getByLabel("Name").focus();
+  await page.keyboard.press("Enter");
+  const row = page.getByRole("table", { name: "API tokens" }).getByRole("row", { name: /ci-pipeline/ });
+  await expect(row).toContainText("read-write");
+  await expect(row).toContainText("default");
+  await context.close();
+});
+
+test("a backup is taken by keyboard and its epoch picked from the backups", async ({ page }) => {
+  await startPersistent();
+  await page.goto(`${server!.base}/studio/databases/default`);
+  await page.request.post(`${server!.base}/query`, { data: { query: SEED } });
+  const backUp = page.getByRole("button", { name: "Back up now" });
+  await backUp.focus();
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "Back up default" });
+  await expect(dialog.getByLabel("Label (optional)")).toBeFocused();
+  // A label the server refuses is said before it is sent
+  await page.keyboard.type("pre import");
+  await expect(dialog.getByLabel("Label (optional)")).toHaveAttribute("aria-invalid", "true");
+  await expect(dialog.getByRole("button", { name: "Back up now" })).toBeDisabled();
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.type("pre-import");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("status").filter({ hasText: "Backup pre-import of default is on the server." })).toBeVisible();
+
+  // The epoch starts at the backup's; another epoch presses no backup, and the backup picks its epoch again
+  const epoch = page.getByLabel("Epoch");
+  const reach = await epoch.inputValue();
+  expect(Number(reach)).toBeGreaterThan(0);
+  const pick = page.getByRole("group", { name: "Backups" }).getByRole("button", { name: /pre-import/ });
+  await expect(pick).toHaveAttribute("aria-pressed", "true");
+  await epoch.fill("0");
+  await expect(pick).toHaveAttribute("aria-pressed", "false");
+  await pick.focus();
+  await page.keyboard.press("Space");
+  await expect(epoch).toHaveValue(reach);
+});
+
+test("the graph switches between 2D, 2.5D and 3D and keeps its layout", async ({ page }) => {
+  await open(page);
+  await seed(page);
+  const layout = page.getByRole("combobox", { name: "Layout" });
+  await layout.click();
+  await page.getByRole("option", { name: "Tree" }).click();
+  await expect(layout).toHaveText("Tree");
+  for (const dimension of ["2.5D", "3D", "2D"]) {
+    await page.getByRole("radio", { name: dimension, exact: true }).click();
+    await expect(page.getByRole("radio", { name: dimension, exact: true })).toBeChecked();
+  }
+  await expect(layout).toHaveText("Tree");
+});
+
+test("points and timestamps read as places and dates, and located nodes go on the map", async ({ page }) => {
+  await open(page);
+  await run(page, "RETURN point({latitude: 52.3676, longitude: 4.9041}) AS place, current_timestamp() AS at");
+  const results = page.getByRole("table", { name: "Results" });
+  await expect(results.getByRole("cell", { name: "52.3676, 4.9041" })).toBeVisible();
+  await expect(results.getByRole("cell", { name: /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/ })).toBeVisible();
+  // The JSON view keeps the values as the server sent them
+  await page.getByRole("radio", { name: "JSON" }).click();
+  await expect(page.locator(".st-main-json")).toContainText("$point");
+  await page.getByRole("radio", { name: "Graph" }).click();
+
+  // With located nodes drawn, the stage offers 2D and 3D, and no 2.5D
+  await run(page, "INSERT (:City {name: 'Lisbon', location: point({latitude: 38.7223, longitude: -9.1393})})");
+  await run(page, "MATCH (c:City) RETURN c");
+  await expect(page.getByRole("radio", { name: "3D", exact: true })).toBeVisible();
+  await expect(page.getByRole("radio", { name: "2.5D", exact: true })).toHaveCount(0);
+});
+
+test("a query's warnings show with their code", async ({ page }) => {
+  await open(page);
+  await run(page, "RETURN [1] + [2] AS joined");
+  await expect(page.getByText(/on two lists is deprecated/)).toBeVisible();
+  await expect(page.getByText("01X02", { exact: true })).toBeVisible();
+});
+
+test("the new database dialog says when the server's options did not load", async ({ page }) => {
+  server = await startServer({ kind: "none" });
+  await failWith(page, "**/system/resources", "resources broke");
+  await open(page, "/studio/databases");
+  await page.getByRole("button", { name: "New database" }).click();
+  await expect(page.getByRole("dialog", { name: "New database" }).getByRole("alert")).toContainText(
+    "The server's options did not load (resources broke)",
+  );
+});
+
+test("the databases page names a database whose sizes did not load", async ({ page }) => {
+  server = await startServer({ kind: "none" });
+  await failWith(page, "**/db/default/stats", "stats broke");
+  await open(page, "/studio/databases");
+  await expect(page.getByRole("alert").filter({ hasText: "The sizes did not load for default (stats broke)." })).toBeVisible();
+});
+
+test("the sidebar says why the database list and the schema did not load", async ({ page }) => {
+  server = await startServer({ kind: "none" });
+  await failWith(page, "**/db", "list broke");
+  await failWith(page, "**/db/default/schema", "schema broke");
+  await page.goto(`${server.base}/studio/`);
+  await expect(page.getByRole("alert").filter({ hasText: "The database list did not load: list broke" })).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: "The schema did not load: schema broke" })).toBeVisible();
+});
+
+test("a database page says a tiers failure as an alert and a refused log as a note", async ({ page }) => {
+  await startPersistent();
+  await failWith(page, "**/admin/default/storage-tiers", "tiers broke");
+  await page.route("**/admin/default/wal", (route) =>
+    route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ error: "forbidden", detail: null }) }),
+  );
+  await page.goto(`${server!.base}/studio/databases/default`);
+  await expect(page.getByRole("alert").filter({ hasText: "The storage tiers did not load: tiers broke" })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "The write-ahead log figures are not shown." })).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: "Some details did not load" })).toHaveCount(0);
+});
+
+test("the third-party notices are served beside the font licences", async ({ page }) => {
+  server = await startServer({ kind: "none" });
+  const res = await page.request.get(`${server.base}/studio/licenses/THIRD-PARTY.txt`);
+  expect(res.status()).toBe(200);
+  const text = await res.text();
+  expect(text).toContain("Third-party notices for Grafeo Studio");
+  expect(text).toMatch(/^@grafeo-db\/ui@\S+ \(Apache-2\.0\)$/m);
+  expect(text).toMatch(/^react@\S+ \(MIT\)$/m);
+});
+
+test("a backup downloads on a plain-HTTP LAN address behind Basic auth", async ({ browser }) => {
+  // The download is a navigation, which carries neither fetch metadata nor the Studio's marker: it works only where
+  // the browser sends the login it holds for the server without a new challenge.
+  const lan = Object.values(networkInterfaces())
+    .flat()
+    .find((a) => a?.family === "IPv4" && !a.internal)?.address;
+  test.skip(!lan, "no non-loopback IPv4 address on this machine");
+  await startPersistent({ kind: "basic", user: "admin", password: "secret" }, lan);
+  const context = await browser.newContext({ httpCredentials: { username: "admin", password: "secret" }, acceptDownloads: true });
+  const page = await context.newPage();
+  await open(page, "/studio/databases/default");
+  expect(await page.evaluate(() => window.isSecureContext)).toBe(false);
+  await page.getByRole("button", { name: "Back up now" }).click();
+  await page.getByRole("dialog", { name: "Back up default" }).getByRole("button", { name: "Back up now" }).click();
+  const table = page.getByRole("table", { name: "Backups" });
+  const downloaded = page.waitForEvent("download");
+  await table.getByRole("link", { name: "Download" }).first().click();
+  const download = await downloaded;
+  expect(await download.failure()).toBeNull();
+  expect(download.suggestedFilename()).toMatch(/\.grafeo$/);
+  await context.close();
 });
