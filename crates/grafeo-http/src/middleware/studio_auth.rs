@@ -103,7 +103,14 @@ mod tests {
         );
 
         let resp = app
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::HOST, "localhost:7474")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
 
@@ -112,6 +119,15 @@ mod tests {
             resp.headers().get(header::WWW_AUTHENTICATE).unwrap(),
             r#"Basic realm="Grafeo Studio", charset="UTF-8""#
         );
+
+        // A request that names no host (HTTP/1.0 without `Host`) gets no
+        // prompt: its name can't be checked.
+        let resp = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(resp.headers().get(header::WWW_AUTHENTICATE).is_none());
     }
 
     #[tokio::test]

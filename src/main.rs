@@ -227,15 +227,19 @@ async fn main() {
         let mut app = grafeo_http::router(app_state.clone());
 
         // Merge Studio UI routes if enabled. Studio is composed OUTSIDE
-        // grafeo_http::router(), so it does not inherit the API's auth
-        // middleware. When the auth feature is on, wrap_with_auth re-applies
-        // auth here so Studio is protected whenever credentials are
-        // configured at runtime, and attaches a wrapper that sets
-        // WWW-Authenticate: Basic on 401 responses so browsers show a
-        // native credential prompt.
+        // grafeo_http::router(), so it does not inherit the API's middleware.
+        // The cross-site layer is re-applied, so a server without credentials
+        // serves the Studio only on its trusted host names as it does the API.
+        // When the auth feature is on, wrap_with_auth re-applies auth here so
+        // Studio is protected whenever credentials are configured at runtime,
+        // and attaches a wrapper that sets WWW-Authenticate: Basic on 401
+        // responses so browsers show a native credential prompt.
         #[cfg(feature = "studio")]
         {
-            let studio = grafeo_studio::router();
+            let studio = grafeo_http::middleware::cross_site::wrap_with_cross_site(
+                grafeo_studio::router(),
+                app_state.clone(),
+            );
             #[cfg(feature = "auth")]
             let studio =
                 grafeo_http::middleware::studio_auth::wrap_with_auth(studio, app_state.clone());

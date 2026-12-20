@@ -423,6 +423,19 @@ pub fn router(state: AppState) -> Router {
     .with_state(state)
 }
 
+/// The router for in-process tests, whose requests name no host: each gets
+/// `Host: localhost`, as from a client on this machine, unless it sets one.
+#[cfg(test)]
+pub(crate) fn test_router(state: AppState) -> Router {
+    async fn on_localhost(mut req: axum::extract::Request) -> axum::extract::Request {
+        req.headers_mut()
+            .entry(axum::http::header::HOST)
+            .or_insert(HeaderValue::from_static("localhost"));
+        req
+    }
+    router(state).layer(axum::middleware::map_request(on_localhost))
+}
+
 /// Serve the HTTP router on the given listener with graceful shutdown.
 ///
 /// Wraps `axum::serve` with `ConnectInfo<SocketAddr>` so rate limiting

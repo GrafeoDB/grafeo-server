@@ -49,7 +49,8 @@
 //! A server without credentials also answers only on host names it trusts
 //! (every request but the probes): a DNS-rebinding page reaches it under the
 //! page's own name, where any read would otherwise be the page's to see. An IP
-//! address is never such a name, so it is always answered.
+//! address is never such a name, so it is always answered; a request that
+//! names no host at all (HTTP/1.0 without `Host`) is not.
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -96,10 +97,9 @@ fn host_rule_applies(credentials: bool, basic: bool, headers: &HeaderMap) -> boo
 }
 
 /// Whether a request is for a host name this server answers on (its `Host`,
-/// or its target's authority); a request without either is.
-#[cfg(feature = "auth")]
+/// or its target's authority); a request without either is not.
 pub(crate) fn request_host_is_answered<B>(req: &Request<B>, trusted_hosts: &[String]) -> bool {
-    request_host(req).is_none_or(|h| host_is_answered(&h, trusted_hosts))
+    request_host(req).is_some_and(|h| host_is_answered(&h, trusted_hosts))
 }
 
 /// The host a request is for: its `Host` header, or the authority of its
@@ -127,7 +127,7 @@ pub async fn cross_site_middleware(
     let credentials = has_credentials(&state);
     if !credentials
         && !is_probe(req.uri().path())
-        && request_host(&req).is_some_and(|h| !host_is_answered(&h, state.trusted_hosts()))
+        && !request_host_is_answered(&req, state.trusted_hosts())
     {
         tracing::warn!(
             path = %req.uri().path(),
@@ -199,6 +199,16 @@ pub async fn cross_site_middleware(
         return (StatusCode::FORBIDDEN, axum::Json(body)).into_response();
     }
     next.run(req).await
+}
+
+/// Puts `router` (the Studio's, composed outside [`crate::router`]) behind
+/// the cross-site rule, so a server without credentials serves it only on its
+/// trusted host names, as it does the API.
+pub fn wrap_with_cross_site(router: axum::Router, state: AppState) -> axum::Router {
+    router.layer(axum::middleware::from_fn_with_state(
+        state,
+        cross_site_middleware,
+    ))
 }
 
 /// Why a browser page's login or write on an untrusted name is refused, and

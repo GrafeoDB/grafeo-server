@@ -607,7 +607,7 @@ mod tests {
 
     fn app() -> axum::Router {
         let state = AppState::new_in_memory(300);
-        crate::router(state)
+        crate::test_router(state)
     }
 
     /// SPARQL may not be enabled in per-crate tests; accept both 200-level and

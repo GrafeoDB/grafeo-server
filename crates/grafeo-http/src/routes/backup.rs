@@ -325,7 +325,7 @@ mod tests {
 
     fn app() -> axum::Router {
         let state = crate::AppState::new_in_memory(300);
-        crate::router(state)
+        crate::test_router(state)
     }
 
     #[tokio::test]
