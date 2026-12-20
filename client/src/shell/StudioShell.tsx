@@ -38,12 +38,7 @@ function StudioStatus() {
   if (reachable === false) state = <StatusItem tone="error">Server unreachable</StatusItem>;
   else if (wb.running) state = <StatusItem>Running query…</StatusItem>;
   else if (wb.refused) state = <StatusItem tone="error">{REFUSED_SHORT[wb.refused]}</StatusItem>;
-  else if (wb.error)
-    state = (
-      <StatusItem tone="error" title={wb.error}>
-        {wb.error}
-      </StatusItem>
-    );
+  else if (wb.error) state = <StatusItem tone="error">{wb.error}</StatusItem>;
   else state = <StatusItem tone="ok">Ready</StatusItem>;
   return (
     <StatusBar
