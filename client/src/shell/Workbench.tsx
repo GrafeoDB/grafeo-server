@@ -1,8 +1,9 @@
-import { useState, type KeyboardEvent, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import {
   Button,
   CopyResults,
   Dialog,
+  Field,
   GraphView,
   Inspector,
   JsonView,
@@ -11,6 +12,7 @@ import {
   ResultsPanel,
   ResultsTable,
   StateNote,
+  TextInput,
   ViewSwitch,
   type QueryResult,
 } from "@grafeo-db/ui";
@@ -23,16 +25,8 @@ export function EditorArea() {
   const { activeDatabase } = useServer();
   const [saving, setSaving] = useState(false);
 
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
-    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
-    e.preventDefault();
-    e.stopPropagation();
-    wb.historyStep(e.key === "ArrowUp" ? 1 : -1);
-  };
-
   return (
-    <div className="st-editor" onKeyDownCapture={onKeyDown}>
+    <div className="st-editor">
       <QueryEditor
         value={wb.text}
         onChange={wb.setText}
@@ -42,6 +36,7 @@ export function EditorArea() {
         onRun={wb.run}
         onExplain={wb.explain}
         onSave={() => setSaving(true)}
+        onHistoryStep={wb.historyStep}
         running={wb.running}
         database={activeDatabase}
       />
@@ -73,34 +68,19 @@ function SaveQueryDialog({ open, onClose, onSave }: { open: boolean; onClose(): 
       open={open}
       onClose={close}
       title="Save query"
+      onSubmit={save}
       footer={
         <>
           <Button onClick={close}>Cancel</Button>
-          <Button variant="primary" disabled={!name.trim()} onClick={save}>
+          <Button type="submit" variant="primary" disabled={!name.trim()}>
             Save query
           </Button>
         </>
       }
     >
-      <form
-        className="gu-field"
-        onSubmit={(e) => {
-          e.preventDefault();
-          save();
-        }}
-      >
-        <label htmlFor="st-save-name">Name</label>
-        <input
-          id="st-save-name"
-          className="gu-input"
-          placeholder="friends of Richard"
-          value={name}
-          maxLength={80}
-          autoFocus
-          onChange={(e) => setName(e.target.value)}
-        />
-        <span className="st-hint">Kept in this browser, under Saved queries.</span>
-      </form>
+      <Field label="Name" hint="Kept in this browser, under Saved queries.">
+        <TextInput value={name} onChange={setName} placeholder="friends of Richard" maxLength={80} autoComplete="off" />
+      </Field>
     </Dialog>
   );
 }
