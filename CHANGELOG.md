@@ -39,6 +39,7 @@ Requests that ran on 0.6.3 and now fail or answer differently.
 - **Bolt 5.7 drivers see the right GQLSTATUS**: the server now speaks Bolt 5.6 and 5.7 and sends a FAILURE's `gql_status`, so a Bolt 5.7 driver (the Python driver 6.x) shows `42001` for a syntax error, `25N11` for a write conflict and `08N09` for an unavailable database, where it showed `50N42` for every error.
 - **The Studio says what did not load, and why**: the New database dialog says when the server's options did not load, where it offered LPG and RDF in memory without a word; the Databases page names a database whose sizes failed, and the sidebar gives the reason the database list or the schema did not load. On a database's page a storage tiers failure is an alert and a refused write-ahead log a note, where the first read as a status and the second as part of the failure alert.
 - **The Studio's favicon is 2.9 KB**: a 32 px PNG, in place of the 126 KB one.
+- **The Studio asks for API tokens only where the server keeps them**: it reads `/health`'s `auth.token_store`, so on a server without credentials or a token store the browser console no longer shows a 400 for `GET /admin/tokens` on every load.
 
 ### Security
 
