@@ -2127,6 +2127,42 @@ async fn gwp_call_grafeo_search_text() {
     session.close().await.unwrap();
 }
 
+/// A GWP search error answers with the gRPC status of its kind, as
+/// `/search/*` answers with the HTTP status of its kind; every one was
+/// `NOT_FOUND`, a database being restored included.
+#[cfg(all(feature = "gwp", feature = "vector-index"))]
+#[tokio::test]
+async fn gwp_search_errors_keep_their_status() {
+    let service = grafeo_service::ServiceState::new_in_memory(300);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    drop(listener);
+    let backend = grafeo_gwp::GrafeoBackend::new(service.clone());
+    tokio::spawn(async move {
+        gwp::server::GqlServer::start(backend, addr).await.unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let conn = gwp::client::GqlConnection::connect(&format!("http://{addr}"))
+        .await
+        .unwrap();
+    let mut search = conn.create_search_client();
+    let mut code_of = async |graph: &str| {
+        let params =
+            gwp::server::VectorSearchParams::new(graph, "Doc", "embedding", vec![0.1, 0.2], 3);
+        match search.vector_search(params).await {
+            Err(gwp::error::GqlError::Grpc(status)) => status.code(),
+            other => panic!("{graph}: {other:?}"),
+        }
+    };
+
+    assert_eq!(code_of("nowhere").await, tonic::Code::NotFound);
+    // No vector index on Doc.embedding: the engine refuses the request.
+    assert_eq!(code_of("default").await, tonic::Code::InvalidArgument);
+    let default = service.databases().get("default").unwrap();
+    assert!(default.set_restoring());
+    assert_eq!(code_of("default").await, tonic::Code::Unavailable);
+}
+
 #[cfg(feature = "gwp")]
 #[tokio::test]
 async fn gwp_transaction_commit() {

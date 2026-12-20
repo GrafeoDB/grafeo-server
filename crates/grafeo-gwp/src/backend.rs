@@ -1085,7 +1085,7 @@ impl GqlBackend for GrafeoBackend {
 
         let hits = SearchService::vector_search(self.state.databases(), &req.graph, service_req)
             .await
-            .map_err(|e| GqlError::Session(e.to_string()))?;
+            .map_err(search_error)?;
 
         Ok(hits
             .into_iter()
@@ -1113,7 +1113,7 @@ impl GqlBackend for GrafeoBackend {
 
         let hits = SearchService::text_search(self.state.databases(), &req.graph, service_req)
             .await
-            .map_err(|e| GqlError::Session(e.to_string()))?;
+            .map_err(search_error)?;
 
         Ok(hits
             .into_iter()
@@ -1144,7 +1144,7 @@ impl GqlBackend for GrafeoBackend {
 
         let hits = SearchService::hybrid_search(self.state.databases(), &req.graph, service_req)
             .await
-            .map_err(|e| GqlError::Session(e.to_string()))?;
+            .map_err(search_error)?;
 
         Ok(hits
             .into_iter()
@@ -1373,6 +1373,23 @@ fn gql_error(error: ServiceError, other: impl FnOnce(String) -> GqlError) -> Gql
         ServiceError::Forbidden(message) => GqlError::status(INSUFFICIENT_PRIVILEGE, message),
         error => other(error.to_string()),
     }
+}
+
+/// Maps a search error to the gRPC status of its kind, as `/search/*` answers
+/// with the HTTP status of its kind: a database being restored is
+/// `UNAVAILABLE` (a 503), a bad request `INVALID_ARGUMENT` (a 400), an
+/// internal error `INTERNAL` (a 500).
+fn search_error(error: ServiceError) -> GqlError {
+    let message = error.to_string();
+    GqlError::Grpc(match error {
+        ServiceError::BadRequest(_) => tonic::Status::invalid_argument(message),
+        ServiceError::NotFound(_) => tonic::Status::not_found(message),
+        ServiceError::Forbidden(_) => tonic::Status::permission_denied(message),
+        ServiceError::Timeout => tonic::Status::deadline_exceeded(message),
+        ServiceError::Unavailable(_) => tonic::Status::unavailable(message),
+        ServiceError::TransactionConflict(_) => tonic::Status::aborted(message),
+        _ => tonic::Status::internal(message),
+    })
 }
 
 #[cfg(test)]
