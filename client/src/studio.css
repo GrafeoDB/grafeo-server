@@ -335,6 +335,16 @@ body {
   max-width: 520px;
 }
 
+/* An epoch is a short number, and the backups sit at their own width */
+.st-epoch-form input {
+  width: 160px;
+  font-variant-numeric: tabular-nums;
+}
+
+.st-epoch-form .gu-choice {
+  justify-self: start;
+}
+
 /* Danger zone */
 .st-danger-row {
   display: flex;
