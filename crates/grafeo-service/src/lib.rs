@@ -31,6 +31,7 @@ pub mod session;
 pub mod stream;
 #[cfg(feature = "sync")]
 pub mod sync;
+pub mod tagged;
 #[cfg(feature = "auth")]
 pub mod token_service;
 #[cfg(feature = "auth")]
