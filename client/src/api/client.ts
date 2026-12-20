@@ -1,4 +1,4 @@
-import { paramsJson } from "@grafeo-db/ui";
+import { paramsJson, parseParamsJson } from "@grafeo-db/ui";
 import type {
   QueryRequest,
   QueryResponse,
@@ -63,7 +63,12 @@ export function setAuthToken(token: string | null): void {
   authToken = token;
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  /** Reads the body's text; JSON.parse unless the endpoint needs more. */
+  read: (text: string) => unknown = JSON.parse,
+): Promise<T> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     // Says the call is the Studio's own, so a refusal carries the Basic challenge the browser answers with its login
@@ -94,18 +99,23 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   if (res.status === 204 || res.headers.get("content-length") === "0") {
     return undefined as T;
   }
-  return res.json();
+  return read(await res.text()) as T;
 }
 
 export const api = {
   health: () => request<HealthResponse>("/health"),
 
-  // `paramsJson` writes a parameter's bigint (an integer past 2^53) as its digits, where `JSON.stringify` throws
+  // `paramsJson` writes a parameter's bigint (an integer past 2^53) as its digits, where `JSON.stringify` throws, and
+  // `parseParamsJson` reads a result's integer past 2^53 as a bigint, where `res.json()` would round it
   query: (body: QueryRequest) =>
-    request<QueryResponse>("/query", {
-      method: "POST",
-      body: paramsJson(body),
-    }),
+    request<QueryResponse>(
+      "/query",
+      {
+        method: "POST",
+        body: paramsJson(body),
+      },
+      parseParamsJson,
+    ),
 
   cypher: (body: QueryRequest) =>
     request<QueryResponse>("/cypher", {
