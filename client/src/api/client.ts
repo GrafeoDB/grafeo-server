@@ -1,3 +1,4 @@
+import { paramsJson } from "@grafeo-db/ui";
 import type {
   QueryRequest,
   QueryResponse,
@@ -99,10 +100,11 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 export const api = {
   health: () => request<HealthResponse>("/health"),
 
+  // `paramsJson` writes a parameter's bigint (an integer past 2^53) as its digits, where `JSON.stringify` throws
   query: (body: QueryRequest) =>
     request<QueryResponse>("/query", {
       method: "POST",
-      body: JSON.stringify(body),
+      body: paramsJson(body),
     }),
 
   cypher: (body: QueryRequest) =>

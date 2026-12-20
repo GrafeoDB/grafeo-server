@@ -9,6 +9,7 @@ import {
   JsonView,
   PlanView,
   QueryEditor,
+  QueryParameters,
   ResultsPanel,
   ResultsTable,
   Select,
@@ -26,7 +27,7 @@ import { useServer } from "../context/ServerContext";
 import { useWorkbench } from "../context/WorkbenchContext";
 import type { Explorer } from "./explorer";
 
-/** The editor, with Ctrl+Up and Ctrl+Down stepping through the history. */
+/** The editor, with Ctrl+Up and Ctrl+Down stepping through the history, and the query's parameters under it. */
 export function EditorArea() {
   const wb = useWorkbench();
   const { activeDatabase } = useServer();
@@ -47,6 +48,7 @@ export function EditorArea() {
         running={wb.running}
         database={activeDatabase}
       />
+      <QueryParameters key={wb.paramsKey} defaultValue={wb.params} onChange={wb.setParams} />
       <SaveQueryDialog
         open={saving}
         onClose={() => setSaving(false)}

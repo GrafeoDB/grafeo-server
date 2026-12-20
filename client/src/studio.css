@@ -49,6 +49,14 @@ body {
   display: contents;
 }
 
+/* The query's parameters under the editor, in line with its toolbar; past a few rows they scroll, so the graph keeps
+   its room */
+.st-editor .gu-params {
+  max-height: 40vh;
+  padding: 0 12px 8px;
+  overflow-y: auto;
+}
+
 /* Server rows in the sidebar */
 .st-kv {
   margin: 0;

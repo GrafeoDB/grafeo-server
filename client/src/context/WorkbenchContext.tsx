@@ -1,5 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { LanguageId, MainView, QueryResult, QueryTab, Refusal } from "@grafeo-db/ui";
+import {
+  paramsJson,
+  parseParamsJson,
+  type LanguageId,
+  type MainView,
+  type QueryResult,
+  type QueryTab,
+  type Refusal,
+} from "@grafeo-db/ui";
 import { api, GrafeoApiError, refusedKind } from "../api/client";
 import type { QueryRequest, QueryResponse } from "../types/api";
 import { toPlan, toQueryResult } from "../adapter/toQueryResult";
@@ -10,7 +18,12 @@ export interface SavedQuery {
   name: string;
   query: string;
   language?: LanguageId;
+  /** The parameters as `paramsJson` writes them, so an integer past 2^53 keeps every digit. */
+  params?: string;
 }
+
+/** Query parameters as grafeo's JSON `params` reads them (plain JSON plus its tags, a bigint past 2^53). */
+export type Params = Record<string, unknown>;
 
 export interface HistoryEntry {
   query: string;
@@ -47,6 +60,13 @@ export interface WorkbenchContextValue {
   /** The database and language of the last run, for the status bar. */
   lastRun: { database: string; language: LanguageId } | null;
 
+  /** The active tab's parameters, as they last read: the part loads them when it mounts. */
+  params: Params;
+  /** The parameters part's key: a new one when the tab changes or a saved query loads its parameters. */
+  paramsKey: string;
+  /** The part's change: null while a row does not read, which holds the run back. */
+  setParams(params: Params | null): void;
+
   mainView: MainView;
   setMainView(view: MainView): void;
   resultsCollapsed: boolean;
@@ -58,8 +78,11 @@ export interface WorkbenchContextValue {
   saved: SavedQuery[];
   saveQuery(name: string): void;
   removeSaved(index: number): void;
-  /** A query from history, the examples or saved queries: into the active tab when it is empty, else a new tab. */
-  openQuery(query: string, language?: LanguageId): void;
+  /**
+   * A query from history, the examples or saved queries: into the active tab when it is empty, else a new tab. A saved
+   * query's `params` (its text, empty for none) load with it.
+   */
+  openQuery(query: string, language?: LanguageId, params?: string): void;
 }
 
 const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);
@@ -69,6 +92,7 @@ const SAVED_KEY = "grafeo-saved-queries";
 const HISTORY_KEY = "grafeo-query-history";
 const MAX_HISTORY = 50;
 const tabTextKey = (id: string) => `grafeo-editor-tab-${id}`;
+const tabParamsKey = (id: string) => `grafeo-editor-tab-params-${id}`;
 
 const ALL_LANGUAGES: LanguageId[] = ["gql", "cypher", "gremlin", "graphql", "sparql", "sql"];
 const LPG_LANGUAGES = new Set<LanguageId>(["gql", "cypher", "gremlin", "graphql", "sql"]);
@@ -99,8 +123,26 @@ function isTabState(value: unknown): value is TabState {
 }
 
 function isSavedList(value: unknown): value is SavedQuery[] {
-  return Array.isArray(value) && value.every((q) => typeof q?.name === "string" && typeof q.query === "string");
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (q) => typeof q?.name === "string" && typeof q.query === "string" && (q.params === undefined || typeof q.params === "string"),
+    )
+  );
 }
+
+/** Parameters kept as `paramsJson` text, read back exactly; none when missing or unreadable. */
+function readParams(text: string | null | undefined): Params {
+  if (!text) return {};
+  try {
+    const value = parseParamsJson(text);
+    return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Params) : {};
+  } catch {
+    return {};
+  }
+}
+
+const PARAMS_NOTE = "A query parameter does not read yet; its row says why.";
 
 function isHistory(value: unknown): value is HistoryEntry[] {
   return Array.isArray(value) && value.every((e) => typeof e?.query === "string" && typeof e.timestamp === "number");
@@ -131,6 +173,7 @@ function loadTabs(): TabState {
 }
 
 const FIRST_QUERY = "MATCH (n) RETURN n LIMIT 25";
+const NO_PARAMS: Params = {};
 
 export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const { activeDatabase, activeModel, health, refreshSchema, refreshDatabases } = useServer();
@@ -151,6 +194,14 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const [resultsCollapsed, setResultsCollapsed] = useState(false);
   const [history, setHistory] = useState<HistoryEntry[]>(() => readJson(HISTORY_KEY, [], isHistory));
   const [saved, setSaved] = useState<SavedQuery[]>(() => readJson(SAVED_KEY, [], isSavedList));
+  // Each tab's parameters as they last read, kept for the session as its text is
+  const [tabParams, setTabParams] = useState<Record<string, Params>>(() =>
+    Object.fromEntries(tabState.tabs.map((tab) => [tab.id, readParams(readStored(tabParamsKey(tab.id), "session"))])),
+  );
+  // Counts the loads of saved parameters, so the part mounts again with them
+  const [paramsLoads, setParamsLoads] = useState(0);
+  // The part (by its key) holding a row that does not read
+  const [badParams, setBadParams] = useState<string | null>(null);
   const historyCursor = useRef(-1);
   // The text before Ctrl+Up stepped into the history, given back when stepping past the newest entry.
   const historyDraft = useRef("");
@@ -164,6 +215,8 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
 
   const activeTab = tabState.tabs.find((t) => t.id === tabState.activeTabId) ?? tabState.tabs[0];
   const text = texts[activeTab.id] ?? "";
+  const params = tabParams[activeTab.id] ?? NO_PARAMS;
+  const paramsKey = `${activeTab.id}:${paramsLoads}`;
 
   const persistTabs = useCallback((state: TabState) => writeJson(TABS_KEY, state), []);
 
@@ -181,6 +234,19 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       writeText(value);
     },
     [writeText],
+  );
+
+  const writeParams = useCallback((id: string, value: Params) => {
+    setTabParams((prev) => ({ ...prev, [id]: value }));
+    writeStored(tabParamsKey(id), paramsJson(value), "session");
+  }, []);
+
+  const setParams = useCallback(
+    (next: Params | null) => {
+      setBadParams(next === null ? paramsKey : null);
+      if (next) writeParams(activeTab.id, next);
+    },
+    [paramsKey, activeTab.id, writeParams],
   );
 
   const updateTabs = useCallback(
@@ -203,13 +269,14 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   );
 
   const addTabWith = useCallback(
-    (query: string, language?: LanguageId) => {
+    (query: string, language?: LanguageId, loaded?: Params) => {
       const tab = newTab(tabState.tabs, language ?? activeTab.language);
       setTexts((prev) => ({ ...prev, [tab.id]: query }));
       writeStored(tabTextKey(tab.id), query, "session");
+      if (loaded) writeParams(tab.id, loaded);
       updateTabs((prev) => ({ tabs: [...prev.tabs, tab], activeTabId: tab.id }));
     },
-    [updateTabs, tabState.tabs, activeTab.language],
+    [updateTabs, tabState.tabs, activeTab.language, writeParams],
   );
 
   const addTab = useCallback(() => addTabWith(""), [addTabWith]);
@@ -217,7 +284,13 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const closeTab = useCallback(
     (id: string) => {
       removeStored(tabTextKey(id), "session");
+      removeStored(tabParamsKey(id), "session");
       setTexts((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      setTabParams((prev) => {
         const next = { ...prev };
         delete next[id];
         return next;
@@ -281,6 +354,14 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     async (query: string, explain: boolean) => {
       const statement = query.trim();
       if (!statement) return;
+      if (badParams === paramsKey) {
+        // Nothing stale stays on screen, as after a failed run
+        setResult(null);
+        setRaw(null);
+        setRefused(undefined);
+        setError(PARAMS_NOTE);
+        return;
+      }
       const id = ++runId.current;
       const database = activeDatabase;
       const current = () => id === runId.current && databaseRef.current === database;
@@ -289,6 +370,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       setRefused(undefined);
       const body: QueryRequest = { query: explain ? `EXPLAIN ${statement}` : statement, language };
       if (activeDatabase !== "default") body.database = activeDatabase;
+      if (Object.keys(params).length > 0) body.params = params;
       try {
         const response = await api.query(body);
         if (!current()) return;
@@ -319,7 +401,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       }
       if (!explain) addHistory(statement, language);
     },
-    [language, activeDatabase, addHistory, mainView, refreshSchema, refreshDatabases],
+    [language, activeDatabase, addHistory, mainView, refreshSchema, refreshDatabases, badParams, paramsKey, params],
   );
 
   const run = useCallback(() => void execute(text, false), [execute, text]);
@@ -343,12 +425,14 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       const trimmed = name.trim();
       if (!trimmed || !text.trim()) return;
       setSaved((prev) => {
-        const next = [...prev, { name: trimmed, query: text, language }];
+        const query: SavedQuery = { name: trimmed, query: text, language };
+        if (Object.keys(params).length > 0) query.params = paramsJson(params);
+        const next = [...prev, query];
         writeJson(SAVED_KEY, next);
         return next;
       });
     },
-    [text, language],
+    [text, language, params],
   );
 
   const removeSaved = useCallback((index: number) => {
@@ -360,18 +444,23 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const openQuery = useCallback(
-    (query: string, requested?: LanguageId) => {
+    (query: string, requested?: LanguageId, savedParams?: string) => {
       // A language the active database does not run (or an unknown one from an older Studio) is not taken over:
       // the tab shows, and runs, the language it has.
       const lang = isLanguage(requested) && languages.includes(requested) ? requested : undefined;
+      const loaded = savedParams === undefined ? undefined : readParams(savedParams);
       if (!text.trim()) {
         setText(query);
         if (lang) setLanguage(lang);
+        if (loaded) {
+          writeParams(activeTab.id, loaded);
+          setParamsLoads((n) => n + 1);
+        }
       } else {
-        addTabWith(query, lang ?? language);
+        addTabWith(query, lang ?? language, loaded);
       }
     },
-    [text, setText, setLanguage, addTabWith, language, languages],
+    [text, setText, setLanguage, addTabWith, language, languages, writeParams, activeTab.id],
   );
 
   // A new database is a new graph: the old result and selection do not belong to it. Adjusted while rendering,
@@ -407,6 +496,9 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       error,
       refused,
       lastRun,
+      params,
+      paramsKey,
+      setParams,
       mainView,
       setMainView,
       resultsCollapsed,
@@ -420,7 +512,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     }),
     [
       tabState.tabs, activeTab, text, setText, selectTab, addTab, closeTab, renameTab, language, languages, setLanguage, run,
-      explainFn, running, result, raw, error, refused, lastRun, mainView, resultsCollapsed, history,
+      explainFn, running, result, raw, error, refused, lastRun, params, paramsKey, setParams, mainView, resultsCollapsed, history,
       historyStep, saved, saveQuery, removeSaved, openQuery,
     ],
   );

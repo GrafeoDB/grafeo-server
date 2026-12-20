@@ -12,7 +12,8 @@ export default function SavedQueriesPage() {
   const rows: Row[] = wb.saved.map((q, index) => ({ ...q, index }));
 
   const open = (q: SavedQuery) => {
-    wb.openQuery(q.query, q.language);
+    // Empty text for a query saved without parameters, so none stay from before
+    wb.openQuery(q.query, q.language, q.params ?? "");
     navigate("/");
   };
 
