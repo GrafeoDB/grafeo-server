@@ -38,8 +38,14 @@ function querySent(page: Page) {
   return page.waitForRequest((req) => req.method() === "POST" && new URL(req.url()).pathname === "/query");
 }
 
-/** Types `query` into the editor in place of its text. */
+/** The line a run folds the editor to on a phone, which opens it again. */
+function foldLine(page: Page) {
+  return page.getByRole("button", { name: /^Edit query: / });
+}
+
+/** Types `query` into the editor in place of its text, opening it first when a run on a phone folded it. */
 async function write(page: Page, query: string) {
+  if (await foldLine(page).isVisible()) await foldLine(page).click();
   const box = editor(page);
   await box.click();
   await page.keyboard.press("ControlOrMeta+a");
@@ -323,14 +329,105 @@ test("a result integer past 2^53 shows and copies with every digit", async ({ pa
   await expect(page.locator(".gu-results-pre")).toContainText("9007199254740993,");
 });
 
+/** The graph stage's height in pixels. */
+async function stageHeight(page: Page) {
+  return (await page.locator(".st-stage").boundingBox())!.height;
+}
+
+test("on a wide screen and a tablet a run leaves the editor and its parameters open", async ({ page }) => {
+  await open(page);
+  await write(page, "RETURN $n AS n");
+  await page.getByRole("button", { name: "Add parameter" }).click();
+  await page.getByRole("textbox", { name: "Name of parameter 1" }).fill("n");
+  await page.getByRole("textbox", { name: "Value of $n" }).fill("one");
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024 }]) {
+    await page.setViewportSize(viewport);
+    await runIt(page);
+    await expect(editor(page)).toBeVisible();
+    await expect(page.getByRole("textbox", { name: "Value of $n" })).toHaveValue("one");
+    await expect(foldLine(page)).toHaveCount(0);
+  }
+});
+
 test.describe("on a phone", () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
-  test("a selection leaves the graph in view, and Inspect opens and closes the inspector", async ({ page }) => {
+  async function openOnPhone(page: Page) {
     server = await startServer({ kind: "none" });
     await page.goto(server.base + "/studio/");
     // The connection's line is in the sidebar, a drawer at this width: the status bar says Ready
     await expect(page.locator(".gu-statusbar").getByText("Ready", { exact: true })).toBeVisible();
+  }
+
+  test("a run folds the editor and its parameters to one line, which runs again and opens them", async ({ page }) => {
+    await openOnPhone(page);
+    await run(page, SEED);
+    await write(page, "MATCH (p:Person) WHERE p.age >= $min RETURN p, $team AS team");
+    await page.getByRole("button", { name: "Add parameter" }).click();
+    await page.getByRole("textbox", { name: "Name of parameter 1" }).fill("min");
+    await page.getByRole("combobox", { name: "Type of $min" }).click();
+    await page.getByRole("option", { name: "integer", exact: true }).click();
+    await page.getByRole("spinbutton", { name: "Value of $min" }).fill("31");
+    await page.getByRole("button", { name: "Add parameter" }).click();
+    await page.getByRole("textbox", { name: "Name of parameter 2" }).fill("team");
+    await page.getByRole("textbox", { name: "Value of $team" }).fill("Pied Piper");
+    // Unfolded, the editor and two parameter rows left the graph 221 px of the 844
+    expect(await stageHeight(page)).toBeLessThan(300);
+    await runIt(page);
+
+    // One line: the query's start, its parameter count and Run, which takes the focus the editor's Run had
+    const line = foldLine(page);
+    await expect(line).toHaveAttribute("aria-expanded", "false");
+    await expect(line).toHaveAccessibleName("Edit query: MATCH (p:Person) WHERE p.age >= $min RETURN p, $team AS team, 2 parameters");
+    await expect(line).toContainText("2 parameters");
+    await expect(editor(page)).toBeHidden();
+    await expect(page.getByRole("textbox", { name: "Value of $team" })).toBeHidden();
+    await expect(runButton(page)).toBeFocused();
+    expect(await stageHeight(page)).toBeGreaterThanOrEqual(500);
+
+    // Run stays on the line, and runs the query with its parameters
+    const sent = querySent(page);
+    await runIt(page);
+    expect((await sent).postData()).toContain('"min":31');
+    await expect(line).toBeVisible();
+
+    // The line opens the editor by keys, with focus in it and the parameters under it
+    await line.focus();
+    await page.keyboard.press("Enter");
+    await expect(editor(page)).toBeFocused();
+    await expect(page.getByRole("textbox", { name: "Value of $team" })).toHaveValue("Pied Piper");
+    await expect(line).toHaveCount(0);
+
+    // A failed run leaves it open, to fix the query
+    await write(page, "MATCH (p RETURN p");
+    await runButton(page).click();
+    await expect(page.getByRole("alert").first()).toBeVisible();
+    await expect(editor(page)).toBeFocused();
+    await expect(line).toHaveCount(0);
+  });
+
+  test("a selection table starts folded to its head, and its toggle opens it", async ({ page }) => {
+    await openOnPhone(page);
+    await run(page, SEED);
+    await run(page, "MATCH (p:Person) RETURN p");
+    await needsCanvas(page);
+    await page.keyboard.press("s");
+    await lasso(page);
+    await expect(strip(page)).toContainText("3 selected");
+    const toggle = page.locator(".gu-shell-results").getByRole("button", { name: "Results", exact: true });
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(page.locator(".gu-shell-results").getByText("Selection", { exact: true })).toBeVisible();
+    await expect(page.getByRole("table", { name: "Selected nodes" })).toHaveCount(0);
+    // The folded editor and the folded table leave the graph most of the screen
+    expect(await stageHeight(page)).toBeGreaterThanOrEqual(650);
+
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await expect(page.getByRole("table", { name: "Selected nodes" }).getByRole("row")).toHaveCount(4);
+  });
+
+  test("a selection leaves the graph in view, and Inspect opens and closes the inspector", async ({ page }) => {
+    await openOnPhone(page);
     await run(page, SEED);
     await run(page, "MATCH (p:Person) RETURN p");
     const inspector = page.getByRole("complementary", { name: "Inspector" });
