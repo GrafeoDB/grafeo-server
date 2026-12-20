@@ -153,7 +153,7 @@ test("creates a database with a name alone, queries it, and deletes it", async (
 
   // Delete asks for the name before it enables.
   await page.getByRole("button", { name: "Delete database" }).click();
-  const confirm = page.getByRole("dialog", { name: "Delete hooli?" });
+  const confirm = page.getByRole("alertdialog", { name: "Delete hooli?" });
   const destroy = confirm.getByRole("button", { name: "Delete database" });
   await expect(destroy).toBeDisabled();
   await confirm.getByRole("textbox").fill("hooli");
@@ -215,7 +215,7 @@ test("creates a token, shows it once, counts it, and revokes it", async ({ brows
   await expect(reveal).toHaveCount(0);
 
   await table.getByRole("button", { name: "Revoke" }).click();
-  await page.getByRole("dialog", { name: "Revoke ci-pipeline?" }).getByRole("button", { name: "Revoke token" }).click();
+  await page.getByRole("alertdialog", { name: "Revoke ci-pipeline?" }).getByRole("button", { name: "Revoke token" }).click();
   await expect(page.getByText("No tokens yet. New token creates one and shows it once.")).toBeVisible();
   await expect(entry).toHaveAccessibleDescription("0");
   await context.close();
