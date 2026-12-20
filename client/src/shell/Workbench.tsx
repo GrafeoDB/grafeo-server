@@ -4,16 +4,19 @@ import {
   CopyResults,
   Dialog,
   Field,
-  GraphView,
+  GraphStage,
   Inspector,
   JsonView,
   PlanView,
   QueryEditor,
   ResultsPanel,
   ResultsTable,
+  Select,
   StateNote,
   TextInput,
   ViewSwitch,
+  type Dimension,
+  type LayoutName,
   type QueryResult,
 } from "@grafeo-db/ui";
 import { useServer } from "../context/ServerContext";
@@ -90,20 +93,48 @@ function serverJson(result: QueryResult, rawRows: unknown[][] | null) {
   return { columns: result.columns, rows: rawRows ?? result.rows };
 }
 
-/** The graph, or another view of the result, with the floating view switch. */
+/** The layouts the graph offers, Classic (the default) first: the short list the IDE offers too. */
+const LAYOUTS: { value: LayoutName; label: string }[] = [
+  { value: "classic", label: "Classic" },
+  { value: "kosmeo", label: "Kosmeo" },
+  { value: "tree", label: "Tree" },
+  { value: "radial", label: "Radial" },
+  { value: "layered", label: "Layered" },
+  { value: "circle", label: "Circle" },
+];
+
+/** The graph in 2D, 2.5D or 3D, or another view of the result, with the floating view switch. */
 export function MainArea() {
   const wb = useWorkbench();
   const { result, running, mainView } = wb;
+  const [dimension, setDimension] = useState<Dimension>("2d");
+  const [layout, setLayout] = useState<LayoutName>("classic");
   let body: ReactNode;
   if (mainView === "graph" || !result || running) {
+    const tools = (
+      <Select
+        size="sm"
+        aria-label="Layout"
+        options={LAYOUTS}
+        value={layout}
+        onChange={(next) => setLayout(next as LayoutName)}
+      />
+    );
     body = (
-      <GraphView
+      <GraphStage
         result={result}
-        running={running}
-        error={wb.error}
-        refused={wb.refused}
-        selectedId={wb.selectedId}
-        onSelect={wb.setSelectedId}
+        dimension={dimension}
+        onDimensionChange={setDimension}
+        layout={layout}
+        view={{
+          running,
+          error: wb.error,
+          refused: wb.refused,
+          selectedId: wb.selectedId,
+          onSelect: wb.setSelectedId,
+          tools,
+        }}
+        view3d={{ running, error: wb.error, selectedId: wb.selectedId, onSelect: wb.setSelectedId, tools }}
       />
     );
   } else if (mainView === "table") {
