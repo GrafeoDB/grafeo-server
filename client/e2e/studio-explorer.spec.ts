@@ -260,6 +260,104 @@ test("parameters typed by keyboard go to the server, a point comes back as a pla
   expect(body).toContain('"n":9007199254740993');
   expect(body).toContain('"where":{"$point":{"crs":"wgs-84","longitude":4.9041,"latitude":52.3676}}');
   await expect(page.getByRole("table", { name: "Results" }).getByRole("cell", { name: "52.3676, 4.9041" })).toBeVisible();
+  // And comes back with every digit, where res.json() would round it to ...992
+  await expect(page.getByRole("table", { name: "Results" }).getByRole("cell", { name: "9007199254740993" })).toBeVisible();
+});
+
+test("on a wide screen a point parameter takes one line, its coordinates labelled", async ({ page }) => {
+  await open(page);
+  await write(page, "RETURN $office AS office");
+  await page.getByRole("button", { name: "Add parameter" }).click();
+  await page.getByRole("textbox", { name: "Name of parameter 1" }).fill("office");
+  await page.getByRole("combobox", { name: "Type of $office" }).click();
+  await page.getByRole("option", { name: "point", exact: true }).click();
+  await page.getByRole("textbox", { name: "Latitude of $office" }).fill("37.4419");
+  await page.getByRole("textbox", { name: "Longitude of $office" }).fill("-122.143");
+  const fields = [
+    page.getByRole("textbox", { name: "Name of parameter 1" }),
+    page.getByRole("combobox", { name: "Type of $office" }),
+    page.getByRole("combobox", { name: "System of $office" }),
+    page.getByRole("textbox", { name: "Latitude of $office" }),
+    page.getByRole("textbox", { name: "Longitude of $office" }),
+    page.getByRole("button", { name: "Remove $office" }),
+  ];
+  const middles = await Promise.all(fields.map(async (field) => {
+    const box = (await field.boundingBox())!;
+    return box.y + box.height / 2;
+  }));
+  for (const middle of middles) expect(Math.abs(middle - middles[0])).toBeLessThanOrEqual(2);
+  // Left to right in the keyboard's order
+  const lefts = await Promise.all(fields.map(async (field) => (await field.boundingBox())!.x));
+  expect([...lefts].sort((a, b) => a - b)).toEqual(lefts);
+  const row = page.locator(".gu-params-row").first();
+  await expect(row.getByText("Latitude", { exact: true })).toBeVisible();
+  await expect(row.getByText("Longitude", { exact: true })).toBeVisible();
+  // One control's height and the row's padding, where the stacked row took three lines
+  expect((await row.boundingBox())!.height).toBeLessThan(48);
+});
+
+test("a result integer past 2^53 shows and copies with every digit", async ({ page }) => {
+  // Copies land here, in every browser, instead of on a clipboard the test can't read everywhere
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (text: string) => void ((window as unknown as { copied: string[] }).copied ??= []).push(text) },
+    });
+  });
+  await open(page);
+  await run(page, "RETURN 9007199254740993 AS big, 42 AS small");
+  const results = page.getByRole("table", { name: "Results" });
+  await expect(results.getByRole("cell", { name: "9007199254740993" })).toBeVisible();
+  await expect(results.getByRole("cell", { name: "42", exact: true })).toBeVisible();
+  const panel = page.locator(".gu-results");
+  await panel.getByRole("button", { name: "Copy CSV" }).click();
+  await expect(panel.getByRole("button", { name: "Copied" })).toBeVisible();
+  await panel.getByRole("button", { name: "Copy JSON" }).click();
+  const copied = () => page.evaluate(() => (window as unknown as { copied?: string[] }).copied ?? []);
+  await expect.poll(async () => (await copied()).length).toBe(2);
+  const [csv, json] = await copied();
+  expect(csv).toBe("big,small\r\n9007199254740993,42");
+  // A JSON number with every digit, as the server sent it
+  expect(json.replace(/\s/g, "")).toContain("[[9007199254740993,42]]");
+  await page.getByRole("radio", { name: "JSON" }).click();
+  await expect(page.locator(".gu-results-pre")).toContainText("9007199254740993,");
+});
+
+test.describe("on a phone", () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  test("a selection leaves the graph in view, and Inspect opens and closes the inspector", async ({ page }) => {
+    server = await startServer({ kind: "none" });
+    await page.goto(server.base + "/studio/");
+    // The connection's line is in the sidebar, a drawer at this width: the status bar says Ready
+    await expect(page.locator(".gu-statusbar").getByText("Ready", { exact: true })).toBeVisible();
+    await run(page, SEED);
+    await run(page, "MATCH (p:Person) RETURN p");
+    const inspector = page.getByRole("complementary", { name: "Inspector" });
+    await page.getByRole("table", { name: "Results" }).getByRole("button", { name: /Jared Dunn/ }).first().click();
+    const inspect = page.getByRole("button", { name: "Inspect", exact: true });
+    await expect(inspect).toHaveAttribute("aria-expanded", "false");
+    await expect(inspector).toBeHidden();
+
+    // By keys, so focus is on Inspect in every browser (a click focuses no button in WebKit)
+    await inspect.focus();
+    await page.keyboard.press("Enter");
+    await expect(inspect).toHaveAttribute("aria-expanded", "true");
+    await expect(inspector.getByText("Jared Dunn").first()).toBeVisible();
+
+    // Closing it keeps the selection, and focus goes back to Inspect
+    await inspector.getByRole("button", { name: "Close inspector" }).click();
+    await expect(inspector).toBeHidden();
+    await expect(inspect).toHaveAttribute("aria-expanded", "false");
+    await expect(inspect).toBeFocused();
+
+    // Escape on the stage clears the selection, and Inspect goes with it
+    await inspect.click();
+    await expect(inspector).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(inspector).toBeHidden();
+    await expect(inspect).toHaveCount(0);
+  });
 });
 
 test("a parameter that does not read holds the run back and says why", async ({ page }) => {
