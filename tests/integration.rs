@@ -2127,6 +2127,20 @@ async fn gwp_call_grafeo_search_text() {
     session.close().await.unwrap();
 }
 
+/// Serves `service` over GWP alone; returns its endpoint.
+#[cfg(feature = "gwp")]
+async fn serve_gwp(service: grafeo_service::ServiceState) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    drop(listener);
+    let backend = grafeo_gwp::GrafeoBackend::new(service);
+    tokio::spawn(async move {
+        gwp::server::GqlServer::start(backend, addr).await.unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    format!("http://{addr}")
+}
+
 /// A GWP search error answers with the gRPC status of its kind, as
 /// `/search/*` answers with the HTTP status of its kind; every one was
 /// `NOT_FOUND`, a database being restored included.
@@ -2134,15 +2148,8 @@ async fn gwp_call_grafeo_search_text() {
 #[tokio::test]
 async fn gwp_search_errors_keep_their_status() {
     let service = grafeo_service::ServiceState::new_in_memory(300);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr: SocketAddr = listener.local_addr().unwrap();
-    drop(listener);
-    let backend = grafeo_gwp::GrafeoBackend::new(service.clone());
-    tokio::spawn(async move {
-        gwp::server::GqlServer::start(backend, addr).await.unwrap();
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let conn = gwp::client::GqlConnection::connect(&format!("http://{addr}"))
+    let endpoint = serve_gwp(service.clone()).await;
+    let conn = gwp::client::GqlConnection::connect(&endpoint)
         .await
         .unwrap();
     let mut search = conn.create_search_client();
@@ -9510,6 +9517,99 @@ async fn gwp_concurrent_merge_is_gqlstatus_40001() {
         summary.status.unwrap().code
     };
     assert_eq!(code, "40001", "a MERGE conflict is a serialization failure");
+}
+
+// ---------------------------------------------------------------------------
+// An unavailable database: its own code over GWP (08I01) and Bolt
+// ---------------------------------------------------------------------------
+
+/// Closes the default database under its open sessions, as a restore or a
+/// delete does.
+#[cfg(any(feature = "gwp", feature = "bolt"))]
+fn close_default(service: &grafeo_service::ServiceState) {
+    service
+        .databases()
+        .get("default")
+        .unwrap()
+        .db()
+        .close()
+        .unwrap();
+}
+
+/// A database closed under a session is GQLSTATUS 08I01 (class 08,
+/// connection exception, sent as gRPC `UNAVAILABLE`), for a commit and for a
+/// statement, which were a plain transaction error and a syntax error (42001).
+#[cfg(feature = "gwp")]
+#[tokio::test]
+async fn gwp_unavailable_database_is_gqlstatus_08i01() {
+    let service = grafeo_service::ServiceState::new_in_memory(300);
+    let endpoint = serve_gwp(service.clone()).await;
+    let conn = gwp::client::GqlConnection::connect(&endpoint)
+        .await
+        .unwrap();
+    let mut session = conn.create_session().await.unwrap();
+    let mut tx = session.begin_transaction().await.unwrap();
+    let mut cursor = tx.execute_simple("INSERT (:Probe)").await.unwrap();
+    assert!(cursor.is_success().await.unwrap());
+    close_default(&service);
+
+    match tx.commit().await {
+        Err(gwp::error::GqlError::Status { status }) => assert_eq!(status.code, "08I01"),
+        other => panic!("expected 08I01 from the commit, got {other:?}"),
+    }
+    let mut cursor = session
+        .execute("RETURN 1 AS one", std::collections::HashMap::new())
+        .await
+        .unwrap();
+    assert!(!cursor.is_success().await.unwrap());
+    let summary = cursor.summary().await.unwrap().cloned().unwrap();
+    assert_eq!(summary.status.unwrap().code, "08I01");
+}
+
+/// A database closed under a session is the transient `DatabaseUnavailable`
+/// over Bolt, for a commit and for a statement.
+#[cfg(feature = "bolt")]
+#[tokio::test]
+async fn bolt_unavailable_database_is_a_transient_error() {
+    let service = grafeo_service::ServiceState::new_in_memory(300);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    drop(listener);
+    let backend = grafeo_boltr::GrafeoBackend::new(service.clone()).with_advertise_addr(addr);
+    tokio::spawn(async move {
+        grafeo_boltr::serve(backend, addr, grafeo_boltr::BoltrOptions::default())
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let mut session = boltr::client::BoltSession::connect(addr).await.unwrap();
+    session.begin().await.unwrap();
+    let _summary = session.run("INSERT (:Probe)").await.unwrap();
+    close_default(&service);
+
+    let unavailable = "Neo.TransientError.General.DatabaseUnavailable";
+    // The client keeps only the message of a failed COMMIT, so read its
+    // FAILURE: `code` up to Bolt 5.6, `neo4j_code` from 5.7.
+    let conn = session.connection();
+    conn.send(&boltr::message::ClientMessage::Commit)
+        .await
+        .unwrap();
+    match conn.recv().await.unwrap() {
+        boltr::message::ServerMessage::Failure { metadata } => {
+            let code = metadata
+                .get("neo4j_code")
+                .or_else(|| metadata.get("code"))
+                .and_then(|v| v.as_str());
+            assert_eq!(code, Some(unavailable), "{metadata:?}");
+        }
+        other => panic!("expected a FAILURE from the commit, got {other:?}"),
+    }
+    let mut session = boltr::client::BoltSession::connect(addr).await.unwrap();
+    match session.run("RETURN 1 AS one").await {
+        Err(boltr::BoltError::Query { code, .. }) => assert_eq!(code, unavailable),
+        other => panic!("expected a FAILURE from the statement, got {other:?}"),
+    }
 }
 
 /// The concurrent MERGE conflict over Bolt is a transient error, which drivers

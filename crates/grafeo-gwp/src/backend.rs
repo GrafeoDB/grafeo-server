@@ -1363,14 +1363,19 @@ fn refuse_database_options(config: &CreateGraphConfig) -> Result<(), GqlError> {
 /// Maps a service error to a GWP error: a conflict with a concurrent
 /// transaction is GQLSTATUS 40001 (serialization failure), which clients
 /// retry; a refused one is 42501 (insufficient privilege), not a mistake in
-/// the statement; anything else gets `other`, with the message (42001 for a
-/// statement, a transaction error for a commit).
+/// the statement; an unavailable database is 08I01 (gRPC `UNAVAILABLE`) and a
+/// timeout 25I03 (gRPC `DEADLINE_EXCEEDED`); anything else gets `other`, with
+/// the message (42001 for a statement, a transaction error for a commit).
 fn gql_error(error: ServiceError, other: impl FnOnce(String) -> GqlError) -> GqlError {
     match error {
         ServiceError::TransactionConflict(message) => {
             GqlError::status(SERIALIZATION_FAILURE, message)
         }
         ServiceError::Forbidden(message) => GqlError::status(INSUFFICIENT_PRIVILEGE, message),
+        ServiceError::Unavailable(message) => {
+            GqlError::status(status::DATABASE_UNAVAILABLE, message)
+        }
+        ServiceError::Timeout => GqlError::status(status::TRANSACTION_TIMEOUT, error.to_string()),
         error => other(error.to_string()),
     }
 }
@@ -1424,6 +1429,42 @@ mod tests {
             }
         }
         frames
+    }
+
+    /// A timeout and an unavailable database have their own GQLSTATUS, and
+    /// the gRPC code of its class, whether a statement or a commit fails with
+    /// them (each passes its own fallback).
+    #[test]
+    fn a_timeout_and_an_unavailable_database_have_their_own_codes() {
+        let cases = || {
+            [
+                (
+                    ServiceError::Timeout,
+                    "25I03",
+                    tonic::Code::DeadlineExceeded,
+                ),
+                (
+                    ServiceError::Unavailable("database 'default' is closed".into()),
+                    "08I01",
+                    tonic::Code::Unavailable,
+                ),
+            ]
+        };
+        let statement = |message: String| GqlError::status(status::INVALID_SYNTAX, message);
+        for (fallback, name) in [
+            (&statement as &dyn Fn(String) -> GqlError, "statement"),
+            (&GqlError::Transaction, "commit"),
+        ] {
+            for (error, code, grpc) in cases() {
+                let error = gql_error(error, fallback);
+                assert_eq!(
+                    error.gql_status().map(|s| s.code.as_str()),
+                    Some(code),
+                    "{name}"
+                );
+                assert_eq!(error.to_grpc_status().code(), grpc, "{name}");
+            }
+        }
     }
 
     #[tokio::test]

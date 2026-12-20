@@ -372,7 +372,7 @@ impl BoltBackend for GrafeoBackend {
             QueryService::dispatch(engine, &statement, language.as_deref(), params_opt).map_err(
                 |e| {
                     bolt_error(e, |message| BoltError::Query {
-                        code: "Neo.ClientError.Statement.SyntaxError".to_string(),
+                        code: boltr::status::SYNTAX_ERROR.to_string(),
                         message,
                     })
                 },
@@ -542,20 +542,20 @@ impl BoltBackend for GrafeoBackend {
 /// Maps a service error to the Bolt failure drivers act on: a conflict with a
 /// concurrent transaction is a transient error (Neo4j drivers retry managed
 /// transactions only on those), an unavailable database the transient
-/// `DatabaseUnavailable`, a permission error `Forbidden`; anything else gets
-/// `other`, with the message.
+/// `DatabaseUnavailable`, a timeout `TransactionTimedOut`, a permission error
+/// `Forbidden`; anything else gets `other`, with the message. boltr adds the
+/// GQLSTATUS of each code to the FAILURE for Bolt 5.7 drivers.
 fn bolt_error(error: ServiceError, other: impl FnOnce(String) -> BoltError) -> BoltError {
-    match error {
-        ServiceError::Forbidden(msg) => BoltError::Forbidden(msg),
-        ServiceError::TransactionConflict(message) => BoltError::Query {
-            code: "Neo.TransientError.Transaction.Outdated".to_string(),
-            message,
-        },
-        ServiceError::Unavailable(message) => BoltError::Query {
-            code: "Neo.TransientError.General.DatabaseUnavailable".to_string(),
-            message,
-        },
-        error => other(error.to_string()),
+    let code = match &error {
+        ServiceError::Forbidden(_) => return BoltError::Forbidden(error.to_string()),
+        ServiceError::TransactionConflict(_) => boltr::status::TRANSACTION_OUTDATED,
+        ServiceError::Unavailable(_) => boltr::status::DATABASE_UNAVAILABLE,
+        ServiceError::Timeout => boltr::status::TRANSACTION_TIMED_OUT,
+        _ => return other(error.to_string()),
+    };
+    BoltError::Query {
+        code: code.to_string(),
+        message: error.to_string(),
     }
 }
 
@@ -594,6 +594,42 @@ mod tests {
 
     fn is_unauthenticated(error: &BoltError) -> bool {
         matches!(error, BoltError::Authentication(_))
+    }
+
+    /// A timeout and an unavailable database have their own codes, whether a
+    /// statement or a commit fails with them (each passes its own fallback).
+    #[test]
+    fn a_timeout_and_an_unavailable_database_have_their_own_codes() {
+        let cases = || {
+            [
+                (
+                    ServiceError::Timeout,
+                    "Neo.ClientError.Transaction.TransactionTimedOut",
+                ),
+                (
+                    ServiceError::Unavailable("database 'default' is closed".into()),
+                    "Neo.TransientError.General.DatabaseUnavailable",
+                ),
+            ]
+        };
+        let statement = |message| BoltError::Query {
+            code: boltr::status::SYNTAX_ERROR.to_string(),
+            message,
+        };
+        for (fallback, name) in [
+            (&statement as &dyn Fn(String) -> BoltError, "statement"),
+            (&BoltError::Transaction, "commit"),
+        ] {
+            for (error, expected) in cases() {
+                match bolt_error(error, fallback) {
+                    BoltError::Query { code, message } => {
+                        assert_eq!(code, expected, "{name}");
+                        assert!(!message.is_empty(), "{name}");
+                    }
+                    other => panic!("{name}: {other:?}"),
+                }
+            }
+        }
     }
 
     /// The second guard of the RESET bypass: whatever the protocol layer lets
