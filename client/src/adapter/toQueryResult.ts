@@ -51,6 +51,8 @@ export function toQueryResult(response: QueryResponse): QueryResult {
     // An edge is drawn only between nodes the result holds.
     edges: [...edges.values()].filter((e) => nodes.has(e.source) && nodes.has(e.target)),
     timeMs: response.execution_time_ms,
+    // The results panel shows them above the rows; an older server sends none
+    warnings: response.warnings ?? [],
   };
 }
 
