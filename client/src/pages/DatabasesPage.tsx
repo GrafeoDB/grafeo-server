@@ -1,12 +1,12 @@
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Button, DataTable, Page, type DataColumn } from "@grafeo-db/ui";
-import { api } from "../api/client";
+import { api, refusedKind } from "../api/client";
 import type { DatabaseStatsResponse, DatabaseSummary } from "../types/api";
 import { useServer } from "../context/ServerContext";
 import { useLoaded } from "../hooks/useLoaded";
 import { bytesText, count, fmt, modelName } from "../shell/format";
-import { Chip, Stats, bytesStat } from "./common";
+import { Chip, Stats, bytesStat, errorMessage } from "./common";
 import NewDatabaseDialog from "./NewDatabaseDialog";
 
 type Row = DatabaseSummary & { stats?: DatabaseStatsResponse };
@@ -18,24 +18,29 @@ export default function DatabasesPage() {
   const [creating, setCreating] = useState(false);
   const host = window.location.host;
 
-  // Sizes come from each database's stats; a database whose stats the server refuses keeps its counts.
+  // Sizes come from each database's stats; a database whose stats the server refuses keeps its counts, and one whose
+  // stats fail otherwise is named with the reason.
   const names = databases.state === "ready" ? databases.data.map((d) => d.name).join("\n") : "";
   const [stats] = useLoaded(async () => {
-    if (!names) return new Map<string, DatabaseStatsResponse>();
-    const entries = await Promise.all(
+    const byName = new Map<string, DatabaseStatsResponse>();
+    const failed: string[] = [];
+    if (!names) return { byName, failed };
+    await Promise.all(
       names.split("\n").map((name) =>
         api.db
           .stats(name)
-          .then((s) => [name, s] as const)
-          .catch(() => null),
+          .then((s) => void byName.set(name, s))
+          .catch((err: unknown) => {
+            if (!refusedKind(err)) failed.push(`${name} (${errorMessage(err)})`);
+          }),
       ),
     );
-    return new Map(entries.filter((e): e is readonly [string, DatabaseStatsResponse] => e !== null));
+    return { byName, failed: failed.sort() };
   }, [names]);
 
   const rows: Row[] = useMemo(() => {
     if (databases.state !== "ready") return [];
-    const byName = stats.state === "ready" ? stats.data : new Map<string, DatabaseStatsResponse>();
+    const byName = stats.state === "ready" ? stats.data.byName : new Map<string, DatabaseStatsResponse>();
     return databases.data.map((d) => ({ ...d, stats: byName.get(d.name) }));
   }, [databases, stats]);
 
@@ -124,6 +129,11 @@ export default function DatabasesPage() {
             ]}
           />
         </div>
+      ) : null}
+      {stats.state === "ready" && stats.data.failed.length > 0 ? (
+        <p className="st-error" role="alert">
+          The sizes did not load for {stats.data.failed.join("; ")}.
+        </p>
       ) : null}
       {databases.state === "failed" ? (
         <p className="st-error" role="alert">

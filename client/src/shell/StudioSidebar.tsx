@@ -132,11 +132,17 @@ export default function StudioSidebar() {
             ))
           : null}
       </SidebarSection>
-      {databases.state === "failed" ? <p className="st-note">The database list did not load.</p> : null}
+      {databases.state === "failed" ? (
+        <p className="st-note st-note-error" role="alert">
+          The database list did not load: {databases.message}
+        </p>
+      ) : null}
 
       <SidebarSection title={`Schema · ${activeDatabase}`} plain>
         {schema.state === "failed" ? (
-          <p className="st-note">The schema did not load.</p>
+          <p className="st-note st-note-error" role="alert">
+            The schema did not load: {schema.message}
+          </p>
         ) : schema.state === "loading" ? null : (
           <SchemaList
             labels={schemaEntries.labels}

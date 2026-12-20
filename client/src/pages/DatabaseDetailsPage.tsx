@@ -1,9 +1,12 @@
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { Button, Choice, DataTable, Field, NumberInput, Page, PageSection, StateNote, type DataColumn } from "@grafeo-db/ui";
+import {
+  Button, Choice, DataTable, Field, FORBIDDEN_NOTE, NumberInput, Page, PageSection, StateNote, UNAUTHENTICATED_NOTE,
+  type DataColumn,
+} from "@grafeo-db/ui";
 import { api, GrafeoApiError } from "../api/client";
 import type { BackupEntry, SectionTierInfo } from "../types/api";
-import { useServer, type Loaded } from "../context/ServerContext";
+import { useServer } from "../context/ServerContext";
 import { useLoaded } from "../hooks/useLoaded";
 import { forgetLabelStyles } from "../labelStyles";
 import { bytesText, fmt, formatDate, modelName } from "../shell/format";
@@ -118,21 +121,14 @@ function DatabaseDetails({ name }: { name: string }) {
   const epochValid =
     epochText.trim() !== "" && Number.isInteger(epoch) && epoch >= 0 && epoch <= reach && epoch !== currentEpoch;
 
-  // What did not load is said, never shown as empty figures or a WAL that is off.
-  const why = (loaded: Loaded<unknown>) =>
-    loaded.state === "failed"
-      ? loaded.message
-      : loaded.state === "refused"
-        ? loaded.refused === "forbidden"
-          ? "no access"
-          : "not signed in"
-        : null;
+  // What did not load is said, never shown as empty figures or a WAL that is off: a failure as an alert, a refusal as
+  // a note (a refused overview says so itself, a refused write-ahead log only here).
   const loadFailures = [
     info.state === "failed" ? `the database (${info.message})` : null,
     stats.state === "failed" ? `its counts and sizes (${stats.message})` : null,
-    // A refused overview says so itself; a refused write-ahead log only here.
-    why(wal) ? `its write-ahead log (${why(wal)})` : null,
+    wal.state === "failed" ? `its write-ahead log (${wal.message})` : null,
   ].filter((f): f is string => f !== null);
+  const walRefused = wal.state === "refused" && !refused ? wal.refused : undefined;
 
   let meta: string | undefined;
   if (info.state === "ready") {
@@ -275,6 +271,11 @@ function DatabaseDetails({ name }: { name: string }) {
         </p>
       ) : null}
       <ActionError message={actionError} />
+      {walRefused ? (
+        <p className="st-hint" role="status">
+          The write-ahead log figures are not shown. {walRefused === "forbidden" ? FORBIDDEN_NOTE : UNAUTHENTICATED_NOTE}
+        </p>
+      ) : null}
       {loadFailures.length ? (
         <div className="st-field-row">
           <p className="st-error" role="alert">
@@ -370,27 +371,27 @@ function DatabaseDetails({ name }: { name: string }) {
           }
         >
           <div className="st-narrow">
-            <DataTable
-              label="Storage tiers"
-              columns={[
-                { key: "section", header: "Section", render: (t: SectionTierInfo) => <span className="gu-mono">{t.section}</span> },
-                {
-                  key: "tier",
-                  header: "Tier",
-                  render: (t: SectionTierInfo) => <Chip tone={TIER[t.tier]?.tone ?? "none"}>{TIER[t.tier]?.name ?? t.tier}</Chip>,
-                },
-              ]}
-              rows={tierRows}
-              rowKey={(t) => t.section}
-              refused={tiers.state === "refused" ? tiers.refused : undefined}
-              empty={
-                tiers.state === "loading"
-                  ? undefined
-                  : tiers.state === "failed"
-                    ? `The storage tiers did not load: ${tiers.message}`
-                    : "No sections loaded yet."
-              }
-            />
+            {tiers.state === "failed" ? (
+              <p className="st-error" role="alert">
+                The storage tiers did not load: {tiers.message}
+              </p>
+            ) : (
+              <DataTable
+                label="Storage tiers"
+                columns={[
+                  { key: "section", header: "Section", render: (t: SectionTierInfo) => <span className="gu-mono">{t.section}</span> },
+                  {
+                    key: "tier",
+                    header: "Tier",
+                    render: (t: SectionTierInfo) => <Chip tone={TIER[t.tier]?.tone ?? "none"}>{TIER[t.tier]?.name ?? t.tier}</Chip>,
+                  },
+                ]}
+                rows={tierRows}
+                rowKey={(t) => t.section}
+                refused={tiers.state === "refused" ? tiers.refused : undefined}
+                empty={tiers.state === "loading" ? undefined : "No sections loaded yet."}
+              />
+            )}
           </div>
         </PageSection>
       ) : null}
