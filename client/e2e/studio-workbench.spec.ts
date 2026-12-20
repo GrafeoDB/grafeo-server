@@ -202,7 +202,9 @@ test("creates a token, shows it once, counts it, and revokes it", async ({ brows
   await page.getByRole("button", { name: "New token" }).click();
   const dialog = page.getByRole("dialog", { name: "New token" });
   await dialog.getByLabel("Name").fill("ci-pipeline");
-  await dialog.getByLabel("Role").selectOption("read-write");
+  // The kit's select: a button with a listbox, not a native select
+  await dialog.getByRole("combobox", { name: "Role" }).click();
+  await page.getByRole("option", { name: /^read-write/ }).click();
   await dialog.getByRole("button", { name: "Create token" }).click();
 
   const reveal = page.getByRole("region", { name: "New token" });
