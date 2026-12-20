@@ -180,13 +180,18 @@ test("old addresses lead to the new pages", async ({ page }) => {
   await expect(page).toHaveURL(/\/studio\/databases$/);
 });
 
-test("a server without credentials has no token management to show", async ({ page }) => {
-  // The token list's answer first, so the check below is not passed by a list still loading.
-  const tokensAnswered = page.waitForResponse((res) => new URL(res.url()).pathname === "/admin/tokens");
+test("a server without credentials has no token management to show, and is not asked for it", async ({ page }) => {
+  // /health says the server keeps no tokens, so the Studio never asks for the list (which answered 400).
+  const asked: string[] = [];
+  page.on("request", (req) => {
+    if (new URL(req.url()).pathname === "/admin/tokens") asked.push(req.method());
+  });
+  const healthAnswered = page.waitForResponse((res) => new URL(res.url()).pathname === "/health");
   await open(page);
-  await tokensAnswered;
+  await healthAnswered;
   await expect(page.getByRole("list", { name: "Studio" }).getByRole("button", { name: "Databases" })).toBeVisible();
   await expect(page.getByRole("list", { name: "Studio" }).getByRole("button", { name: "API tokens" })).toHaveCount(0);
+  expect(asked).toEqual([]);
 });
 
 test("creates a token, shows it once, counts it, and revokes it", async ({ browser }) => {

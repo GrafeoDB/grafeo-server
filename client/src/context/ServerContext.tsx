@@ -128,9 +128,10 @@ ${schemaTick}`;
     return type.toLowerCase();
   }, [databases, activeDatabase]);
 
-  // Builds without the auth feature have no token routes at all.
-  const authBuild = health?.features?.server?.includes("auth") ?? false;
-  const [tokens, refreshTokens] = useLoaded(() => (authBuild ? listTokens() : Promise.resolve(null)), [authBuild]);
+  // The server says whether it keeps tokens, so a server without a token store is not asked (and logs no 400). A server
+  // older than 0.6.4 does not say: there only a build with the auth feature has token routes, and the list answers.
+  const keepsTokens = health?.auth ? health.auth.token_store : (health?.features?.server?.includes("auth") ?? false);
+  const [tokens, refreshTokens] = useLoaded(() => (keepsTokens ? listTokens() : Promise.resolve(null)), [keepsTokens]);
 
   const value = useMemo<ServerContextValue>(
     () => ({

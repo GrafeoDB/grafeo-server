@@ -322,6 +322,11 @@ test.describe("a refused request is said, never shown as empty", () => {
 
     test(`a ${status} on the API tokens`, async ({ page }) => {
       const base = await start({ kind: "none" });
+      // The Studio asks for the list only where /health says the server keeps tokens
+      await page.route("**/health", async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({ response, json: { ...(await response.json()), auth: { credentials: true, token_store: true } } });
+      });
       await refuse(page, "**/admin/tokens", status);
       await page.goto(`${base}/studio/tokens`);
       await expect(page.getByRole("status").filter({ hasText: text })).toBeVisible();
