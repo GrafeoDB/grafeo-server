@@ -210,7 +210,7 @@ function DatabaseDetails({ name }: { name: string }) {
             variant="ghost"
             size="sm"
             disabled={b.kind !== "full"}
-            title={b.kind === "full" ? undefined : "An incremental backup restores through a point in time"}
+            disabledReason="An incremental backup restores through a point in time"
             onClick={() => {
               setRestoreError(null);
               setRestoring(b);

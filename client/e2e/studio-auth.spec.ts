@@ -226,6 +226,14 @@ test.describe("a refused request is said, never shown as empty", () => {
       // The stats keep the public server facts but show no database totals.
       await expect(page.getByText("Uptime", { exact: true })).toBeVisible();
       await expect(page.getByText("Nodes", { exact: true })).toHaveCount(0);
+      // New database is refused too, and keeps its reason within reach of the keyboard.
+      const create = page.getByRole("button", { name: "New database" });
+      await expect(create).toBeDisabled();
+      await create.focus();
+      await expect(create).toBeFocused();
+      await expect(create).toHaveAccessibleDescription(
+        "The server refused the database list, so a new database can't be made from here.",
+      );
     });
   }
 });

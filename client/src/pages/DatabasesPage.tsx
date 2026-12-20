@@ -102,7 +102,7 @@ export default function DatabasesPage() {
         <Button
           variant="primary"
           disabled={!!refused}
-          title={refused ? "The server refused the database list, so a new database can't be made from here." : undefined}
+          disabledReason="The server refused the database list, so a new database can't be made from here."
           onClick={() => setCreating(true)}
         >
           New database
