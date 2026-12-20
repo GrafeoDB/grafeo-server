@@ -31,6 +31,8 @@ Requests that ran on 0.6.3 and now fail or answer differently.
 - **A TIMESTAMP reads as a date and time on every protocol**: HTTP sends `{"$timestamp_us": <integer>}`, the microseconds since the epoch as grafeo's bindings send it, and GWP and Bolt send their `LocalDateTime`, which each also takes as a parameter. All three sent Rust's debug text (`Timestamp(1705314600000000μs)`), which no client could read.
 - **The server stops cleanly on SIGTERM**: `docker stop` and Kubernetes send SIGTERM, which the server ignored as a container's PID 1, so each stop waited out the grace period and ended in a kill, with WAL recovery at the next start. It now shuts down as on Ctrl+C, and a TLS server also closes its open HTTP transactions first, as a plain one does.
 - **A search error keeps its status**: `/search/vector`, `/search/text` and `/search/hybrid` answered every engine error with a 400, and GWP's search calls every error with `NOT_FOUND`; an engine error now answers as it does for a query (503 on a database that is being restored, 500 for an internal error), and over GWP with the matching gRPC status (`UNAVAILABLE`, `INTERNAL`, `INVALID_ARGUMENT`).
+- **A timeout and an unavailable database have their own codes on GWP and Bolt**: over GWP a statement or a commit on a database that is closed or being restored fails with GQLSTATUS `08I01` (gRPC `UNAVAILABLE`) and a timeout with `25I03` (gRPC `DEADLINE_EXCEEDED`), where both were `42001` or a plain transaction error; over Bolt a timeout is `Neo.ClientError.Transaction.TransactionTimedOut`, where it was `Neo.ClientError.Statement.SyntaxError`.
+- **Bolt 5.7 drivers see the right GQLSTATUS**: the server now speaks Bolt 5.6 and 5.7 and sends a FAILURE's `gql_status`, so a Bolt 5.7 driver (the Python driver 6.x) shows `42001` for a syntax error, `25N11` for a write conflict and `08N09` for an unavailable database, where it showed `50N42` for every error.
 
 ### Security
 
@@ -40,6 +42,8 @@ Requests that ran on 0.6.3 and now fail or answer differently.
 ### Dependencies
 
 - **grafeo-engine and grafeo-common 0.6.4** (pinned `=0.6.4`, from 0.6.3): points and query warnings; `||` with a value that is not a string raises `22G12`, a value where a pattern needs a node fails with `GRAFEO-Q002`, and a result larger than the query memory limit fails with `GRAFEO-S001`. See the engine's [0.6.4 changelog](https://github.com/GrafeoDB/grafeo/blob/main/CHANGELOG.md) for every change.
+- **gwp 0.5.2** (requires `0.5.2`, from 0.5.0): GQLSTATUS `08I01` for an unavailable database and `25I03` for a timeout.
+- **boltr 0.5** (requires `0.5`, from 0.4): Bolt 5.6 and 5.7, a FAILURE's `gql_status`, and Neo4j's status codes as constants.
 
 ## [0.6.3] - 2026-11-15
 
