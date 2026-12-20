@@ -14,7 +14,14 @@ pub fn grafeo_to_bolt(value: &grafeo_common::Value) -> BoltValue {
         Value::Float64(f) => BoltValue::Float(*f),
         Value::String(s) => BoltValue::String(s.to_string()),
         Value::Bytes(b) => BoltValue::Bytes(b.to_vec()),
-        Value::Timestamp(t) => BoltValue::String(format!("{t:?}")),
+        // A TIMESTAMP is grafeo's LOCAL DATETIME: the date and time of day in UTC.
+        Value::Timestamp(t) => {
+            let micros = t.as_micros();
+            BoltValue::LocalDateTime(boltr::types::BoltLocalDateTime {
+                seconds: micros.div_euclid(1_000_000),
+                nanoseconds: micros.rem_euclid(1_000_000) * 1_000,
+            })
+        }
         Value::Date(d) => BoltValue::Date(boltr::types::BoltDate {
             days: i64::from(d.as_days()),
         }),
@@ -121,6 +128,21 @@ pub fn grafeo_to_bolt(value: &grafeo_common::Value) -> BoltValue {
         // Bolt has no RDF term: a literal of a known XSD type as that value,
         // any other term as its text.
         Value::RdfTerm(term) => grafeo_to_bolt(&term.export_value()),
+        // Bolt's own point structures, with the SRID naming the system
+        // (4326, 4979, 7203, 9157); x is the longitude for WGS84.
+        Value::Point(point) => match point.z() {
+            Some(z) => BoltValue::Point3D(boltr::types::BoltPoint3D {
+                srid: i64::from(point.srid()),
+                x: point.x(),
+                y: point.y(),
+                z,
+            }),
+            None => BoltValue::Point2D(boltr::types::BoltPoint2D {
+                srid: i64::from(point.srid()),
+                x: point.x(),
+                y: point.y(),
+            }),
+        },
         _ => BoltValue::Null,
     }
 }
@@ -298,9 +320,26 @@ fn bolt_to_grafeo(value: &BoltValue) -> Option<grafeo_common::Value> {
             d.days,
             d.seconds * 1_000_000_000 + d.nanoseconds,
         ))),
-        // Graph structures and datetime not yet supported as query parameters
+        BoltValue::LocalDateTime(dt) => dt
+            .seconds
+            .checked_mul(1_000_000)
+            .and_then(|micros| micros.checked_add(dt.nanoseconds / 1_000))
+            .map(|micros| Value::Timestamp(grafeo_common::types::Timestamp::from_micros(micros))),
+        BoltValue::Point2D(p) => bolt_point(p.srid, p.x, p.y, None),
+        BoltValue::Point3D(p) => bolt_point(p.srid, p.x, p.y, Some(p.z)),
+        // Graph structures and zoned datetimes not yet supported as query parameters
         _ => None,
     }
+}
+
+/// The point a Bolt point structure stands for; `None` for an SRID grafeo
+/// does not know or coordinates its system refuses.
+fn bolt_point(srid: i64, x: f64, y: f64, z: Option<f64>) -> Option<grafeo_common::Value> {
+    use grafeo_common::types::{Crs, Point};
+    let crs = Crs::from_srid(srid)?;
+    Point::new(crs, x, y, z)
+        .ok()
+        .map(grafeo_common::Value::Point)
 }
 
 /// Converts a Bolt value to a Grafeo value, returning `Null` for unsupported types.
@@ -386,11 +425,12 @@ mod tests {
 
     #[test]
     fn bolt_to_grafeo_unsupported_returns_none() {
-        // Spatial types are still unsupported
-        let bolt = BoltValue::Point2D(boltr::types::BoltPoint2D {
-            srid: 4326,
-            x: 1.0,
-            y: 2.0,
+        // Graph structures are results, not parameter values
+        let bolt = BoltValue::Node(boltr::types::BoltNode {
+            id: 1,
+            labels: vec![],
+            properties: BoltDict::new(),
+            element_id: String::new(),
         });
         assert!(bolt_to_grafeo(&bolt).is_none());
     }
@@ -765,16 +805,115 @@ mod tests {
         params.insert("good".into(), BoltValue::Integer(1));
         params.insert(
             "bad".into(),
-            BoltValue::Point2D(boltr::types::BoltPoint2D {
-                srid: 4326,
-                x: 0.0,
-                y: 0.0,
+            BoltValue::Node(boltr::types::BoltNode {
+                id: 1,
+                labels: vec![],
+                properties: BoltDict::new(),
+                element_id: String::new(),
             }),
         );
         let result = convert_params(&params);
         assert_eq!(result.len(), 1);
         assert!(result.contains_key("good"));
         assert!(!result.contains_key("bad"));
+    }
+
+    #[test]
+    fn timestamps_round_trip_as_local_datetimes() {
+        use grafeo_common::types::Timestamp;
+        let ts = grafeo_common::Value::Timestamp(Timestamp::from_micros(1_705_314_600_123_456));
+        let bolt = grafeo_to_bolt(&ts);
+        assert_eq!(
+            bolt,
+            BoltValue::LocalDateTime(boltr::types::BoltLocalDateTime {
+                seconds: 1_705_314_600,
+                nanoseconds: 123_456_000,
+            })
+        );
+        assert_eq!(bolt_to_grafeo(&bolt), Some(ts));
+        // Before the epoch the nanoseconds stay within the second.
+        let before = grafeo_common::Value::Timestamp(Timestamp::from_micros(-1));
+        let bolt = grafeo_to_bolt(&before);
+        assert_eq!(
+            bolt,
+            BoltValue::LocalDateTime(boltr::types::BoltLocalDateTime {
+                seconds: -1,
+                nanoseconds: 999_999_000,
+            })
+        );
+        assert_eq!(bolt_to_grafeo(&bolt), Some(before));
+        // Seconds no timestamp holds are refused, not wrapped.
+        let huge = BoltValue::LocalDateTime(boltr::types::BoltLocalDateTime {
+            seconds: i64::MAX,
+            nanoseconds: 0,
+        });
+        assert_eq!(bolt_to_grafeo(&huge), None);
+    }
+
+    #[test]
+    fn points_round_trip_as_bolt_points() {
+        use grafeo_common::types::{Crs, Point};
+        let point = |crs, x, y, z| grafeo_common::Value::Point(Point::new(crs, x, y, z).unwrap());
+        for (value, bolt) in [
+            (
+                point(Crs::Wgs84, 4.9041, 52.3676, None),
+                BoltValue::Point2D(boltr::types::BoltPoint2D {
+                    srid: 4326,
+                    x: 4.9041,
+                    y: 52.3676,
+                }),
+            ),
+            (
+                point(Crs::Wgs84_3d, 6.8652, 45.8326, Some(4805.59)),
+                BoltValue::Point3D(boltr::types::BoltPoint3D {
+                    srid: 4979,
+                    x: 6.8652,
+                    y: 45.8326,
+                    z: 4805.59,
+                }),
+            ),
+            (
+                point(Crs::Cartesian, 3.0, -0.5, None),
+                BoltValue::Point2D(boltr::types::BoltPoint2D {
+                    srid: 7203,
+                    x: 3.0,
+                    y: -0.5,
+                }),
+            ),
+            (
+                point(Crs::Cartesian3d, 0.1, 0.2, Some(0.3)),
+                BoltValue::Point3D(boltr::types::BoltPoint3D {
+                    srid: 9157,
+                    x: 0.1,
+                    y: 0.2,
+                    z: 0.3,
+                }),
+            ),
+        ] {
+            assert_eq!(grafeo_to_bolt(&value), bolt, "{value}");
+            assert_eq!(bolt_to_grafeo(&bolt), Some(value));
+        }
+        // An unknown SRID, a 2D structure for a 3D system and a latitude out
+        // of range are no points.
+        for refused in [
+            BoltValue::Point2D(boltr::types::BoltPoint2D {
+                srid: 1234,
+                x: 0.0,
+                y: 0.0,
+            }),
+            BoltValue::Point2D(boltr::types::BoltPoint2D {
+                srid: 4979,
+                x: 0.0,
+                y: 0.0,
+            }),
+            BoltValue::Point2D(boltr::types::BoltPoint2D {
+                srid: 4326,
+                x: 0.0,
+                y: 95.0,
+            }),
+        ] {
+            assert_eq!(bolt_to_grafeo(&refused), None, "{refused:?}");
+        }
     }
 
     #[test]
