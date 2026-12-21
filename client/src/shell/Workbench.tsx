@@ -115,6 +115,7 @@ export function EditorArea() {
       </div>
       <SaveQueryDialog
         open={saving}
+        defaultName={wb.activeTab.name}
         onClose={() => setSaving(false)}
         onSave={(name) => {
           wb.saveQuery(name);
@@ -125,8 +126,24 @@ export function EditorArea() {
   );
 }
 
-function SaveQueryDialog({ open, onClose, onSave }: { open: boolean; onClose(): void; onSave(name: string): void }) {
+function SaveQueryDialog({
+  open,
+  defaultName,
+  onClose,
+  onSave,
+}: {
+  open: boolean;
+  /** The tab's name, which the field opens with. */
+  defaultName: string;
+  onClose(): void;
+  onSave(name: string): void;
+}) {
   const [name, setName] = useState("");
+  const [shownOpen, setShownOpen] = useState(open);
+  if (shownOpen !== open) {
+    setShownOpen(open);
+    if (open) setName(defaultName);
+  }
   const close = () => {
     setName("");
     onClose();
@@ -152,7 +169,15 @@ function SaveQueryDialog({ open, onClose, onSave }: { open: boolean; onClose(): 
       }
     >
       <Field label="Name" hint="Kept in this browser, under Saved queries.">
-        <TextInput value={name} onChange={setName} placeholder="friends of Richard" maxLength={80} autoComplete="off" />
+        <TextInput
+          value={name}
+          onChange={setName}
+          // Selected, so typing replaces the tab's name
+          onFocus={(e) => e.currentTarget.select()}
+          placeholder="friends of Richard"
+          maxLength={80}
+          autoComplete="off"
+        />
       </Field>
     </Dialog>
   );

@@ -13,7 +13,7 @@ export default function SavedQueriesPage() {
 
   const open = (q: SavedQuery) => {
     // Empty text for a query saved without parameters, so none stay from before
-    wb.openQuery(q.query, q.language, q.params ?? "");
+    wb.openQuery(q.query, q.language, q.params ?? "", q.name);
     navigate("/");
   };
 

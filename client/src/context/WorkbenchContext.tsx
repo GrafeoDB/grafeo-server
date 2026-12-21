@@ -80,9 +80,9 @@ export interface WorkbenchContextValue {
   removeSaved(index: number): void;
   /**
    * A query from history, the examples or saved queries: into the active tab when it is empty, else a new tab. A saved
-   * query's `params` (its text, empty for none) load with it.
+   * query's `params` (its text, empty for none) load with it, and its `name` names the tab.
    */
-  openQuery(query: string, language?: LanguageId, params?: string): void;
+  openQuery(query: string, language?: LanguageId, params?: string, name?: string): void;
 }
 
 const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);
@@ -158,11 +158,11 @@ function randomId(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function newTab(tabs: QueryTab[], language: LanguageId = "gql"): QueryTab {
+function newTab(tabs: QueryTab[], language: LanguageId = "gql", name?: string): QueryTab {
   const used = new Set(tabs.map((t) => t.name));
   let n = tabs.length + 1;
   while (used.has(`Query ${n}`)) n++;
-  return { id: randomId(), name: `Query ${n}`, language };
+  return { id: randomId(), name: name ?? `Query ${n}`, language };
 }
 
 function loadTabs(): TabState {
@@ -287,8 +287,8 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   );
 
   const addTabWith = useCallback(
-    (query: string, language?: LanguageId, loaded?: Params) => {
-      const tab = newTab(tabState.tabs, language ?? activeTab.language);
+    (query: string, language?: LanguageId, loaded?: Params, name?: string) => {
+      const tab = newTab(tabState.tabs, language ?? activeTab.language, name);
       setTexts((prev) => ({ ...prev, [tab.id]: query }));
       writeStored(tabTextKey(tab.id), query);
       if (loaded) writeParams(tab.id, loaded);
@@ -478,7 +478,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const openQuery = useCallback(
-    (query: string, requested?: LanguageId, savedParams?: string) => {
+    (query: string, requested?: LanguageId, savedParams?: string, name?: string) => {
       // A language the active database does not run (or an unknown one from an older Studio) is not taken over:
       // the tab shows, and runs, the language it has.
       const lang = isLanguage(requested) && languages.includes(requested) ? requested : undefined;
@@ -486,15 +486,16 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       if (!text.trim()) {
         setText(query);
         if (lang) setLanguage(lang);
+        if (name) renameTab(activeTab.id, name);
         if (loaded) {
           writeParams(activeTab.id, loaded);
           setParamsLoads((n) => n + 1);
         }
       } else {
-        addTabWith(query, lang ?? language, loaded);
+        addTabWith(query, lang ?? language, loaded, name);
       }
     },
-    [text, setText, setLanguage, addTabWith, language, languages, writeParams, activeTab.id],
+    [text, setText, setLanguage, renameTab, addTabWith, language, languages, writeParams, activeTab.id],
   );
 
   // A new database is a new graph: the old result and selection do not belong to it. Adjusted while rendering,

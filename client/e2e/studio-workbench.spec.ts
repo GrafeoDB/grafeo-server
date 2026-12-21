@@ -147,6 +147,8 @@ test("saves a query and lists it under Saved queries", async ({ page }) => {
   await run(page, "MATCH (n) RETURN count(n) AS nodes");
   await page.getByRole("button", { name: "Save", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Save query" });
+  // The field opens with the tab's name
+  await expect(dialog.getByLabel("Name")).toHaveValue("Query 1");
   await dialog.getByLabel("Name").fill("count everything");
   await dialog.getByRole("button", { name: "Save query" }).click();
 
@@ -157,6 +159,11 @@ test("saves a query and lists it under Saved queries", async ({ page }) => {
   // Survives a reload: kept in this browser.
   await page.reload();
   await expect(page.getByRole("table", { name: "Saved queries" }).getByText("count everything")).toBeVisible();
+
+  // Opened, it names its tab
+  await page.getByRole("table", { name: "Saved queries" }).getByRole("button", { name: "Open" }).click();
+  await expect(page.getByRole("tablist").getByRole("tab", { name: /count everything/ })).toBeVisible();
+  await expect(editor(page)).toContainText("MATCH (n) RETURN count(n) AS nodes");
 });
 
 test("creates a database with a name alone, queries it, and deletes it", async ({ page }) => {
