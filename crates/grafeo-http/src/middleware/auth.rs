@@ -23,12 +23,17 @@ use crate::error::ApiError;
 use crate::state::AppState;
 
 /// Paths exempt from authentication: CORS preflights, the `/health` and
-/// `/ready` probes (a Kubernetes probe sends no token), and `/metrics` when the
-/// server runs with `--public-metrics`.
+/// `/ready` probes (a Kubernetes probe sends no token), the API docs (Swagger
+/// UI and the OpenAPI document, public descriptions whose Authorize button
+/// takes the credentials for the calls), and `/metrics` when the server runs
+/// with `--public-metrics`.
 fn is_exempt(path: &str, method: &Method, public_metrics: bool) -> bool {
     *method == Method::OPTIONS
         || path == "/health"
         || path == "/ready"
+        || path == "/api/openapi.json"
+        || path == "/api/docs"
+        || path.starts_with("/api/docs/")
         || (public_metrics && path == "/metrics")
 }
 

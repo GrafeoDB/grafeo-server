@@ -232,3 +232,53 @@ async fn studio_pages_challenge_only_on_trusted_names() {
         "{body}"
     );
 }
+
+/// A token-only server serves the Studio's pages without a token: a browser
+/// can't send one with a page load, and the Studio asks for it before it
+/// calls the API, which stays closed.
+#[tokio::test]
+async fn a_token_only_server_serves_the_studio_without_a_token() {
+    let state = grafeo_server::AppState::new(
+        grafeo_service::ServiceState::new_in_memory_with_auth(300, "token".into()),
+        vec![],
+        grafeo_service::types::EnabledFeatures::default(),
+    );
+    let studio = axum::Router::new().route("/studio/", axum::routing::get(|| async { "page" }));
+    let app = grafeo_http::middleware::studio_auth::wrap_with_auth(studio, state.clone())
+        .merge(grafeo_server::router(state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let resp = Client::new()
+        .get(format!("http://{addr}/studio/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(challenge_of(&resp), None);
+    assert_eq!(resp.text().await.unwrap(), "page");
+
+    let resp = Client::new()
+        .get(format!("http://{addr}/db"))
+        .header("X-Grafeo-Studio", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(challenge_of(&resp), None);
+    let resp = Client::new()
+        .get(format!("http://{addr}/db"))
+        .bearer_auth("token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}

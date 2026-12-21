@@ -170,6 +170,25 @@ struct ApiDoc;
 ))]
 struct TokenApiDoc;
 
+/// Names the credentials a server with auth takes, so Swagger UI's Authorize
+/// button sends them: a bearer token always (`X-API-Key` takes the same), and
+/// a Basic login where one is configured. Either one is enough.
+#[cfg(feature = "auth")]
+fn add_security(openapi: &mut utoipa::openapi::OpenApi, basic: bool) {
+    use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityRequirement, SecurityScheme};
+    let components = openapi.components.get_or_insert_with(Default::default);
+    let mut schemes = vec![("bearer", HttpAuthScheme::Bearer)];
+    if basic {
+        schemes.push(("basic", HttpAuthScheme::Basic));
+    }
+    let mut security = Vec::new();
+    for (name, scheme) in schemes {
+        components.add_security_scheme(name, SecurityScheme::Http(Http::new(scheme)));
+        security.push(SecurityRequirement::new(name, Vec::<String>::new()));
+    }
+    openapi.security = Some(security);
+}
+
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
@@ -354,13 +373,16 @@ pub fn router(state: AppState) -> Router {
     );
 
     // Merge Swagger/OpenAPI routes into the main router BEFORE middleware
-    // layers, so they are subject to auth and rate limiting.
+    // layers, so they are subject to rate limiting (auth exempts them).
     #[allow(unused_mut)]
     let mut openapi = ApiDoc::openapi();
     #[cfg(feature = "auth")]
     {
         use utoipa::OpenApi;
         openapi.merge(TokenApiDoc::openapi());
+        if let Some(auth) = state.auth() {
+            add_security(&mut openapi, auth.basic_enabled());
+        }
     }
     let api = api.merge(SwaggerUi::new("/api/docs").url("/api/openapi.json", openapi));
 

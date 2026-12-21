@@ -267,10 +267,11 @@ async fn main() {
         // grafeo_http::router(), so it does not inherit the API's middleware.
         // The cross-site layer is re-applied, so a server without credentials
         // serves the Studio only on its trusted host names as it does the API.
-        // When the auth feature is on, wrap_with_auth re-applies auth here so
-        // Studio is protected whenever credentials are configured at runtime,
-        // and attaches a wrapper that sets WWW-Authenticate: Basic on 401
-        // responses so browsers show a native credential prompt.
+        // When the auth feature is on, wrap_with_auth re-applies auth here on
+        // a server with a Basic login, and attaches a wrapper that sets
+        // WWW-Authenticate: Basic on 401 responses so browsers show a native
+        // credential prompt. A token-only server serves the Studio's files
+        // without a token: the Studio asks for it before it calls the API.
         #[cfg(feature = "studio")]
         {
             let studio = grafeo_http::middleware::cross_site::wrap_with_cross_site(

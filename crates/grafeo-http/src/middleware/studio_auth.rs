@@ -45,27 +45,24 @@ pub async fn studio_www_authenticate(
 /// behind the same auth layer as the API routes, while keeping browser
 /// credential prompts working on 401s.
 ///
-/// When auth is not configured at runtime, `auth_middleware` is a
-/// pass-through, so this function is safe to call unconditionally
-/// whenever the `auth` feature is compiled in.
-///
-/// The Basic challenge is added only where a Basic login can succeed: a
-/// token-only server refuses the Studio with a plain 401, since a browser
-/// prompt for a user name and password could never get through.
+/// Only a server where a Basic login can succeed gates the Studio: the
+/// browser's prompt is its sign-in. A token-only server serves the Studio's
+/// files without a token, since they are code with no data, and the Studio
+/// asks for the token itself; its API calls stay protected. A server without
+/// credentials has nothing to check.
 pub fn wrap_with_auth(router: axum::Router, state: crate::state::AppState) -> axum::Router {
-    let basic = state.auth().is_some_and(|auth| auth.basic_enabled());
-    let router = router.layer(axum::middleware::from_fn_with_state(
-        state.clone(),
-        crate::middleware::auth::auth_middleware,
-    ));
-    if basic {
-        router.layer(axum::middleware::from_fn_with_state(
+    if !state.auth().is_some_and(|auth| auth.basic_enabled()) {
+        return router;
+    }
+    router
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::auth::auth_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
             state,
             studio_www_authenticate,
         ))
-    } else {
-        router
-    }
 }
 
 #[cfg(test)]

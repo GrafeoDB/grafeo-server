@@ -506,6 +506,56 @@ async fn swagger_ui_serves_html() {
     assert!(content_type.contains("text/html"));
 }
 
+/// Swagger UI and the OpenAPI document load without credentials, so a
+/// token-only server's docs open in a browser. The document names the
+/// credentials the server takes, for Swagger UI's Authorize button, and the
+/// API itself stays closed.
+#[cfg(feature = "auth")]
+#[tokio::test]
+async fn api_docs_open_without_credentials_and_name_them() {
+    let client = Client::new();
+    let doc = |base: String| {
+        let client = client.clone();
+        async move {
+            let resp = client
+                .get(format!("{base}/api/openapi.json"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.json::<Value>().await.unwrap()
+        }
+    };
+
+    let token_only = spawn_server_with_auth("secret-token").await;
+    let resp = client
+        .get(format!("{token_only}/api/docs/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = doc(token_only.clone()).await;
+    let schemes = &body["components"]["securitySchemes"];
+    assert_eq!(schemes["bearer"]["type"], "http", "{schemes}");
+    assert_eq!(schemes["bearer"]["scheme"], "bearer", "{schemes}");
+    assert!(schemes.get("basic").is_none(), "{schemes}");
+    assert_eq!(body["security"], json!([{"bearer": []}]));
+    let resp = client.get(format!("{token_only}/db")).send().await.unwrap();
+    assert_eq!(resp.status(), 401, "the API stays closed");
+
+    let basic = spawn_server_with_basic_auth("admin", "secret").await;
+    let body = doc(basic).await;
+    assert_eq!(
+        body["components"]["securitySchemes"]["basic"]["scheme"],
+        "basic"
+    );
+    assert_eq!(body["security"], json!([{"bearer": []}, {"basic": []}]));
+
+    // A server without credentials asks for none
+    let body = doc(spawn_server().await).await;
+    assert!(body.get("security").is_none(), "{}", body["security"]);
+}
+
 // ---------------------------------------------------------------------------
 // Example query validation
 // ---------------------------------------------------------------------------
