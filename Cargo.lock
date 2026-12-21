@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-boltr"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "async-trait",
  "boltr",
@@ -1505,7 +1505,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-gwp"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "dashmap",
  "grafeo-common",
@@ -1521,7 +1521,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-http"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "async-stream",
  "axum",
@@ -1551,14 +1551,14 @@ dependencies = [
 
 [[package]]
 name = "grafeo-maelstrom"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "grafeo-server"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-service"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -1632,7 +1632,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-studio"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "axum",
  "mime_guess",
@@ -1644,7 +1644,7 @@ dependencies = [
 
 [[package]]
 name = "grafeo-sync"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "axum",
  "grafeo-service",
