@@ -26,27 +26,33 @@ docker run -p 7474:7474 -e GRAFEO_AUTH_TOKEN=my-secret-token -v grafeo-data:/dat
 
 The images listen on `0.0.0.0`, so they refuse to start without credentials: set `GRAFEO_AUTH_TOKEN` (or `GRAFEO_AUTH_USER` and `GRAFEO_AUTH_PASSWORD`), or `GRAFEO_ALLOW_UNAUTHENTICATED=true` to accept unauthenticated access (for a trusted network only).
 
-Four image tiers are available. Sizes are the compressed download for amd64 (0.6.2).
+Four image tiers are available. Sizes are the compressed download for amd64.
 
-| Tier         | Tag                    | Transport         | Languages | AI/Search   | Web UI | Image (incl. Debian slim) |
-| ------------ | ---------------------- | ----------------- | --------- | ----------- | ------ | ------------------------- |
-| **gwp**      | `grafeo-server:gwp`    | GWP (gRPC :7688)  | GQL       | No          | No     | ~37 MB  |
-| **bolt**     | `grafeo-server:bolt`   | Bolt v5 (:7687)   | Cypher    | No          | No     | ~37 MB  |
-| **standard** | `grafeo-server:latest` | HTTP (:7474); GWP with `--gwp` | All 6 | No   | Studio | ~48 MB  |
-| **full**     | `grafeo-server:full`   | HTTP + GWP + Bolt | All 6     | Yes + embed | Studio | ~53 MB  |
+| Tier         | Tag                    | Transport         | Languages   | AI/Search   | Points | Web UI | Image (incl. Debian slim) |
+| ------------ | ---------------------- | ----------------- | ----------- | ----------- | ------ | ------ | ------------------------- |
+| **gwp**      | `grafeo-server:gwp`    | GWP (gRPC :7688)  | GQL         | No          | No     | No     | ~37.8 MB |
+| **bolt**     | `grafeo-server:bolt`   | Bolt v5 (:7687)   | Cypher, GQL | No          | No     | No     | ~37.2 MB |
+| **standard** | `grafeo-server:latest` | HTTP (:7474); GWP with `--gwp` | All 6 | No     | Yes    | Studio | ~49.6 MB |
+| **full**     | `grafeo-server:full`   | HTTP + GWP + Bolt | All 6       | Yes + embed | Yes    | Studio | ~54.4 MB |
+
+The gwp and bolt images are built without the `spatial` feature, so `point()`, `distance()` and `withinBBox()` fail there with `GRAFEO-Q004`. Every image includes authentication.
 
 ```bash
-# GWP - gRPC wire protocol, GQL only
-docker run -p 7688:7688 -e GRAFEO_AUTH_TOKEN=my-secret-token grafeo/grafeo-server:gwp --host 0.0.0.0 --data-dir /data
+# GWP: gRPC wire protocol, GQL only
+docker run -p 7688:7688 -e GRAFEO_AUTH_TOKEN=my-secret-token grafeo/grafeo-server:gwp
 
-# Bolt - Neo4j-compatible wire protocol, Cypher
-docker run -p 7687:7687 -e GRAFEO_AUTH_TOKEN=my-secret-token grafeo/grafeo-server:bolt --host 0.0.0.0 --data-dir /data
+# Bolt: Neo4j-compatible wire protocol, Cypher
+docker run -p 7687:7687 -e GRAFEO_AUTH_TOKEN=my-secret-token grafeo/grafeo-server:bolt
 
-# Full - everything including AI, auth, TLS, schemas
+# Full: everything, including AI, TLS and schemas, with GWP and Bolt next to HTTP
 docker run -p 7474:7474 -p 7687:7687 -p 7688:7688 -e GRAFEO_AUTH_TOKEN=my-secret-token grafeo/grafeo-server:full
 ```
 
-Versioned tags: `grafeo-server:0.6.2`, `grafeo-server:0.6.2-gwp`, `grafeo-server:0.6.2-bolt`, `grafeo-server:0.6.2-full`.
+The images take their settings from the environment: `GRAFEO_HOST=0.0.0.0` and `GRAFEO_DATA_DIR=/data` in every image, `GRAFEO_PORT=7474` in the standard and full images, and `GRAFEO_GWP=true` and `GRAFEO_BOLT=true` in the full image (set one to `false` to close that port). Arguments to `docker run` add to these settings, so `docker run ... grafeo/grafeo-server --read-only` still listens on `0.0.0.0` and keeps `/data`. `/data` is a volume, and with `GRAFEO_DATA_DIR` set the `default` database is persistent: mount a named volume (`-v grafeo-data:/data`) to keep it when the container is replaced.
+
+The healthcheck of the standard and full images calls `/health` on `GRAFEO_PORT` (over HTTPS when the server has a certificate), so change the HTTP port with `-e GRAFEO_PORT=8080`, not `--port 8080`, or the container reports unhealthy. The gwp and bolt images check that `GRAFEO_GWP_PORT` or `GRAFEO_BOLT_PORT` accepts a connection.
+
+Each release is also tagged with its version: `grafeo-server:<version>` for standard and `<version>-gwp`, `<version>-bolt` and `<version>-full` for the others (for example `grafeo-server:0.6.4-full`).
 
 See [grafeo/grafeo-server on Docker Hub](https://hub.docker.com/r/grafeo/grafeo-server) for all available tags.
 
@@ -55,6 +61,8 @@ See [grafeo/grafeo-server on Docker Hub](https://hub.docker.com/r/grafeo/grafeo-
 ```bash
 GRAFEO_AUTH_TOKEN=my-secret-token docker compose up -d
 ```
+
+`docker-compose.yml` runs the published `grafeo/grafeo-server:latest` with a named `grafeo-data` volume. It forwards `GRAFEO_AUTH_TOKEN`, `GRAFEO_AUTH_USER`, `GRAFEO_AUTH_PASSWORD` and `GRAFEO_ALLOW_UNAUTHENTICATED` from the shell or a `.env` file. To run a local build, `docker build -t grafeo/grafeo-server:latest .` first.
 
 The server is available at `http://localhost:7474`. Web UI at `http://localhost:7474/studio/`.
 
@@ -369,7 +377,12 @@ All settings are available as CLI flags and environment variables (prefix `GRAFE
 | `GRAFEO_READ_ONLY` | `--read-only` | `false` | Open all databases in read-only mode |
 | `GRAFEO_ALLOW_EXTERNAL_ACCESS` | `--allow-external-access` | `false` | Let admin clients' statements read or write files on the server (`LOAD CSV`, `grafeo.load_nodes_csv` and the other import and export procedures), also on a read-only server or a replica (reads only; writes stay refused). Without it every client is refused (HTTP 403, GWP 42501, Bolt `Forbidden`), admins included; read-only and read-write tokens are refused either way. On a server without authentication every client is the admin, so the flag opens the server's files to every client that can connect |
 | `GRAFEO_SESSION_TTL` | `--session-ttl` | `300` | Transaction session timeout (seconds) |
-| `GRAFEO_QUERY_TIMEOUT` | `--query-timeout` | `30` | Query execution timeout in seconds (0 = disabled) |
+| `GRAFEO_QUERY_TIMEOUT` | `--query-timeout` | `30` | Query timeout in seconds over HTTP, GWP and Bolt; past it the query stops and HTTP answers 504 `timeout`. 0 disables it, the engine's own 30 s limit included |
+| `GRAFEO_SHUTDOWN_TIMEOUT` | `--shutdown-timeout` | `8` | Seconds a stop (SIGTERM or Ctrl+C) waits for running requests; open transactions roll back at once. Stays under the 10 s `docker stop` gives before it kills |
+| `GRAFEO_MAX_BODY_SIZE` | `--max-body-size` | `2097152` | Largest HTTP request body in bytes (2 MiB) |
+| `GRAFEO_MAX_BATCH_SIZE` | `--max-batch-size` | `1000` | Most queries in one `/batch` request |
+| `GRAFEO_BACKUP_DIR` | `--backup-dir` | _(none)_ | Backup directory; `/admin/{db}/backup` answers 400 without it |
+| `GRAFEO_BACKUP_RETENTION` | `--backup-retention` | _(keep all)_ | Full backups to keep per database; a new backup deletes the oldest past it |
 | `GRAFEO_GWP` | `--gwp` | `false` | Serve GWP next to HTTP (a build without HTTP always serves it) |
 | `GRAFEO_GWP_PORT` | `--gwp-port` | `7688` | GQL Wire Protocol (gRPC) port |
 | `GRAFEO_GWP_MAX_SESSIONS` | `--gwp-max-sessions` | `1000` | Max concurrent GWP sessions (0 = unlimited) |
@@ -381,7 +394,8 @@ All settings are available as CLI flags and environment variables (prefix `GRAFE
 | `GRAFEO_BOLT_HANDSHAKE_TIMEOUT` | `--bolt-handshake-timeout` | `30` | Seconds a Bolt connection has to finish its handshake, HELLO and LOGON (0 = no limit) |
 | `GRAFEO_CORS_ORIGINS` | `--cors-origins` | _(none)_ | Comma-separated origins whose pages may call the API, write and open the WebSocket. `*` lets every origin read; on a server with credentials it writes only with a bearer token or API key it sends itself, and without credentials it doesn't write. The WebSocket needs a listed origin |
 | `GRAFEO_TRUSTED_HOSTS` | `--trusted-hosts` | loopback + `--host` | Additional host names the server answers on (DNS-rebinding protection): a server without credentials answers only these names and IP addresses, and a Basic-auth server offers its login and takes browser writes only on them. Add every name clients use: a service name, a LAN host name, and behind a proxy the public name browsers open plus the name the proxy puts in `Host` |
-| `GRAFEO_LOG_LEVEL` | `--log-level` | `info` | Tracing log level |
+| `GRAFEO_TRUSTED_PROXIES` | `--trusted-proxies` | _(none)_ | Comma-separated reverse-proxy IPs whose `X-Forwarded-For` is read, for rate limiting and the audit log's source IP; add `127.0.0.1` for a local proxy |
+| `GRAFEO_LOG_LEVEL` | `--log-level` | `info` | Log level (`error`, `warn`, `info`, `debug`, `trace`) or a filter such as `info,grafeo_http=debug`. `RUST_LOG`, when set, takes its place |
 | `GRAFEO_LOG_FORMAT` | `--log-format` | `pretty` | Log format: `pretty` or `json` |
 | `GRAFEO_RATE_LIMIT` | `--rate-limit` | `0` | Max requests per window per IP (0 = disabled) |
 | `GRAFEO_RATE_LIMIT_WINDOW` | `--rate-limit-window` | `60` | Rate limit window in seconds |
@@ -390,6 +404,8 @@ All settings are available as CLI flags and environment variables (prefix `GRAFE
 | `GRAFEO_AUDIT_MAX_SIZE_MB` | `--audit-max-size-mb` | `100` | Rotate the audit log file past this size in MiB (0 = never) |
 | `GRAFEO_AUDIT_KEEP` | `--audit-keep` | `5` | Rotated audit log files to keep |
 | `GRAFEO_AUDIT_DATA_CHANGES` | `--audit-data-changes` | `false` | Also audit write statements that changed data |
+| `GRAFEO_REPLICATION_MODE` | `--replication-mode` | `standalone` | `standalone`, `primary` or `replica` (builds with `replication`, such as full) |
+| `GRAFEO_PRIMARY_URL` | `--primary-url` | _(none)_ | A replica's primary, such as `http://primary:7474` |
 
 ### Authentication
 
@@ -401,6 +417,7 @@ Included in the default build and every image (feature `auth`). A server on a no
 | `GRAFEO_AUTH_USER` | `--auth-user` | _(none)_ | HTTP Basic username (requires password) |
 | `GRAFEO_AUTH_PASSWORD` | `--auth-password` | _(none)_ | HTTP Basic password (requires username) |
 | `GRAFEO_PUBLIC_METRICS` | `--public-metrics` | `false` | Serve `/metrics` without credentials when auth is on |
+| `GRAFEO_TOKEN_STORE_PATH` | `--token-store-path` | `{data-dir}/tokens.json` | Token store for the API tokens of `/admin/tokens`. The default applies when credentials and `--data-dir` are set; otherwise there is no store unless this flag names one |
 
 When an auth token is set, all API endpoints require `Authorization: Bearer <token>` or `X-API-Key: <token>`. `/health` and `/studio/` are exempt, and `/metrics` too with `--public-metrics` (`GRAFEO_PUBLIC_METRICS`); otherwise a Prometheus scrape sends the token (`authorization` in its scrape config).
 
@@ -448,42 +465,46 @@ grafeo-server --host 0.0.0.0 --data-dir /data --tls-cert /certs/cert.pem --tls-k
 
 ## Feature Flags
 
-Grafeo Server uses Cargo feature flags to control which capabilities are compiled in. The architecture separates transport layers (`http`, `gwp`) from the core database functionality, allowing minimal builds for different deployment scenarios.
+Grafeo Server uses Cargo feature flags to control which capabilities are compiled in. The transport layers (`http`, `gwp`, `bolt`) are separate from the database functionality, so a build can leave out what a deployment doesn't use.
 
 ### Tiers
 
+These are the builds of the Docker images. Sizes are the stripped release binary on Linux amd64, approximately.
+
 | Tier | Cargo Command | Transport | Contents |
 |------|--------------|-----------|--------------|
-| **GWP** | `--no-default-features --features gwp` | GWP (gRPC) | GQL + storage, ~7 MB |
-| **Bolt** | `--no-default-features --features bolt` | Bolt v5 | Cypher + storage, ~8 MB |
-| **Standard** | _(default)_ | HTTP; GWP with `--gwp` | All languages, Studio UI, algos, ~21 MB |
-| **Full** | `--features full` | HTTP + GWP + Bolt | Everything including AI, auth, TLS, ~25 MB |
+| **GWP** | `--no-default-features --features "gwp,auth"` | GWP (gRPC) | GQL, storage, algorithms, auth, ~15.7 MB |
+| **Bolt** | `--no-default-features --features "bolt,auth"` | Bolt v5 | Cypher and GQL, storage, algorithms, auth, ~14.0 MB |
+| **Standard** | _(default)_ | HTTP; GWP with `--gwp` | All languages, Studio UI, algorithms, points, auth, ~33.6 MB |
+| **Full** | `--features full` | HTTP + GWP + Bolt | Everything: adds AI search, embeddings, TLS, schemas, sync and replication, ~44.9 MB |
+
+The default features are `lpg`, `http`, `gwp`, `studio`, `all-languages`, `storage`, `algos`, `spatial`, `tracing` and `auth`.
 
 ```bash
 # Standard (default)
 cargo build --release
 
-# GWP - gRPC wire protocol, GQL only
-cargo build --release --no-default-features --features gwp
+# GWP: gRPC wire protocol, GQL only
+cargo build --release --no-default-features --features "gwp,auth"
 
-# Bolt - Neo4j-compatible, Cypher only
-cargo build --release --no-default-features --features bolt
+# Bolt: Neo4j-compatible
+cargo build --release --no-default-features --features "bolt,auth"
 
-# Full - everything
+# Full: everything
 cargo build --release --features full
 ```
 
 ### Build Your Own
 
-Start with `--no-default-features` and pick what you need. The matrix below shows what works with what.
+Start with `--no-default-features` and pick what you need. Every build includes GQL, the property graph, storage and the graph algorithms, whatever the features say; add `auth` to accept credentials.
 
 **Transport** (pick one or more):
 
 | Feature | Description | Port |
 |---------|-------------|------|
 | `http` | REST API via axum (Swagger, OpenAPI, WebSocket) | 7474 |
-| `gwp` | GQL Wire Protocol (gRPC) | 7688 |
-| `bolt` | Bolt v5 wire protocol (Neo4j compatible) | 7687 |
+| `gwp` | GQL Wire Protocol (gRPC); turns on `gql` and `storage` | 7688 |
+| `bolt` | Bolt v5 wire protocol (Neo4j compatible); turns on `cypher` and `storage` | 7687 |
 
 **Query languages** (pick individually or use `all-languages`):
 
@@ -491,39 +512,48 @@ Start with `--no-default-features` and pick what you need. The matrix below show
 |---------|-------------|-------|
 | `gql` | GQL (ISO/IEC 39075) | Works with all transports |
 | `cypher` | Cypher (openCypher 9.0) | Works with all transports |
-| `sparql` | SPARQL (W3C 1.1) | Implies `rdf` |
+| `sparql` | SPARQL (W3C 1.1) | Turns on the RDF triple store |
 | `gremlin` | Gremlin (Apache TinkerPop) | Works with all transports |
 | `graphql` | GraphQL | Works with all transports |
 | `sql-pgq` | SQL/PGQ (SQL:2023 GRAPH_TABLE) | Works with all transports |
 
 **Engine capabilities**:
 
+| Feature | Description | In default |
+|---------|-------------|------------|
+| `lpg` | Labeled property graph model | Yes |
+| `storage` | `parallel` + `wal` + `grafeo-file` + `spill` + `mmap` | Yes |
+| `algos` | 22+ graph algorithms via CALL procedures | Yes |
+| `spatial` | Point functions: `point()`, `distance()`, `withinBBox()` | Yes |
+| `tracing` | Engine tracing spans and events | Yes |
+| `ai` | `vector-index` + `text-index` + `hybrid-search` + `cdc` | No |
+| `embed` | In-process ONNX embedding generation | No |
+| `triple-store` | RDF triple store (`rdf` is a deprecated alias) | With `sparql` |
+| `ring-index` | Compact wavelet-tree triple index; turns on `triple-store` | No |
+| `shacl` | SHACL validation (`/admin/{db}/validate/shacl`); turns on `sparql` | No |
+| `temporal` | Append-only versioned properties | No |
+| `import` | LOAD DATA format support (`jsonl-import` + `parquet-import`) | No |
+| `metrics` | Engine-level Prometheus metrics | No |
+| `arrow-export` | Query results as Arrow IPC for `Accept: application/vnd.apache.arrow.stream` | No |
+
+`compact-store` and `async-storage` are deprecated, enable nothing and go in 0.7.0.
+
+**Server extras**:
+
 | Feature | Description | Requires |
 |---------|-------------|----------|
-| `storage` | parallel + wal + spill + mmap | Nothing (recommended for all builds) |
-| `algos` | 22+ graph algorithms via CALL procedures | Nothing |
-| `spatial` | Point functions: `point()`, `distance()`, `withinBBox()` (in the default build) | Nothing |
-| `ai` | vector-index + text-index + hybrid-search + cdc | Nothing |
-| `rdf` | RDF triple store | Enabled automatically by `sparql` |
-| `embed` | In-process ONNX embedding generation (~17 MB) | Nothing |
-| `temporal` | Append-only versioned properties | Nothing |
-| `import` | LOAD DATA format support (jsonl-import + parquet-import) | Nothing |
-| `metrics` | Engine-level Prometheus metrics | Nothing |
-
-**Server extras** (require `http`):
-
-| Feature | Description | Requires |
-|---------|-------------|----------|
-| `studio` | Embedded web UI | `http` |
+| `studio` | Embedded web UI | Turns on `http` |
 | `auth` | Bearer token + HTTP Basic auth | Any transport |
 | `tls` | Built-in HTTPS/gRPCS via rustls | Any transport |
-| `owl-schema` | OWL/Turtle schema loading | Nothing |
-| `rdfs-schema` | RDFS schema support | `owl-schema` (implied) |
+| `owl-schema` | OWL/Turtle schema loading | Turns on `sparql` |
+| `rdfs-schema` | RDFS schema support | Turns on `owl-schema` |
 | `json-schema` | JSON Schema validation | Nothing |
+| `sync` | Change feed and `POST /db/{name}/sync`; turns on `cdc` | `http` |
+| `push-changefeed` | SSE stream `/db/{name}/changes/stream`; turns on `sync` | `http` |
+| `replication` | Primary and replica modes; turns on `sync` | `http` |
 
 **Compatibility notes**:
-- `studio` requires `http` (no standalone Studio)
-- `sparql` implies `rdf` (RDF store is always created)
+
 - `gwp` uses port 7688 and `bolt` uses port 7687 by default, configurable via `--gwp-port` / `--bolt-port`; next to `http` they open only with `--gwp` / `--bolt`
 - `auth` and `tls` apply to whichever transports are enabled
 - All features compose freely otherwise
@@ -532,19 +562,16 @@ Start with `--no-default-features` and pick what you need. The matrix below show
 
 ```bash
 # HTTP API without Studio UI
-cargo build --release --no-default-features --features "http,all-languages,storage"
+cargo build --release --no-default-features --features "http,all-languages,storage,auth"
 
-# Standard + auth
-cargo build --release --features auth
+# Standard + TLS
+cargo build --release --features tls
 
 # GWP + Bolt (both wire protocols, no HTTP)
-cargo build --release --no-default-features --features "gwp,bolt,gql,cypher,storage"
+cargo build --release --no-default-features --features "gwp,bolt,auth"
 
 # Minimal AI server (HTTP + GQL + vector/text search)
-cargo build --release --no-default-features --features "http,gql,storage,ai"
-
-# Edge deployment (GWP + GQL, no algorithms)
-cargo build --release --no-default-features --features "gwp,gql,storage"
+cargo build --release --no-default-features --features "http,gql,storage,ai,auth"
 ```
 
 ### Docker Build Targets
@@ -560,16 +587,18 @@ docker build --target full     -t grafeo-server:full .       # All ports
 
 ### Feature Discovery
 
-The `/health` endpoint reports which features are compiled into the running server:
+The `/health` endpoint reports which features are compiled into the running server (here the default build):
 
 ```json
 {
   "status": "ok",
+  "version": "0.6.4",
   "features": {
     "languages": ["gql", "cypher", "sparql", "gremlin", "graphql", "sql-pgq"],
-    "engine": ["parallel", "wal", "spill", "mmap"],
-    "server": ["gwp"]
-  }
+    "engine": ["parallel", "wal", "spill", "mmap", "grafeo-file", "spatial"],
+    "server": ["auth", "gwp"]
+  },
+  "auth": {"credentials": true, "token_store": true}
 }
 ```
 
