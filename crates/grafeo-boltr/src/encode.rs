@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use boltr::error::BoltError;
 use boltr::types::{BoltDict, BoltValue};
 use grafeo_common::PropertyKey;
 
@@ -281,10 +282,11 @@ fn value_to_bolt_rel(value: &grafeo_common::Value) -> boltr::types::BoltUnboundR
     }
 }
 
-/// Converts a Bolt value to a Grafeo value. Returns `None` for unsupported types.
-fn bolt_to_grafeo(value: &BoltValue) -> Option<grafeo_common::Value> {
+/// Converts a Bolt value to a Grafeo value. The error describes the value,
+/// or the element of a list or map, that grafeo cannot represent.
+fn bolt_to_grafeo(value: &BoltValue) -> Result<grafeo_common::Value, String> {
     use grafeo_common::Value;
-    match value {
+    let converted = match value {
         BoltValue::Null => Some(Value::Null),
         BoltValue::Boolean(b) => Some(Value::Bool(*b)),
         BoltValue::Integer(i) => Some(Value::Int64(*i)),
@@ -292,41 +294,81 @@ fn bolt_to_grafeo(value: &BoltValue) -> Option<grafeo_common::Value> {
         BoltValue::String(s) => Some(Value::String(s.as_str().into())),
         BoltValue::Bytes(b) => Some(Value::Bytes(b.clone().into())),
         BoltValue::List(items) => {
-            let converted: Vec<_> = items.iter().filter_map(bolt_to_grafeo).collect();
+            let converted = items
+                .iter()
+                .map(bolt_to_grafeo)
+                .collect::<Result<Vec<_>, _>>()?;
             Some(Value::List(converted.into()))
         }
         BoltValue::Dict(dict) => {
-            let map: std::collections::BTreeMap<_, _> = dict
+            let map = dict
                 .iter()
-                .filter_map(|(k, v)| {
-                    bolt_to_grafeo(v).map(|gv| (grafeo_common::PropertyKey::new(k.as_str()), gv))
+                .map(|(k, v)| {
+                    Ok((
+                        grafeo_common::PropertyKey::new(k.as_str()),
+                        bolt_to_grafeo(v)?,
+                    ))
                 })
-                .collect();
+                .collect::<Result<std::collections::BTreeMap<_, _>, String>>()?;
             Some(Value::Map(std::sync::Arc::new(map)))
         }
-        BoltValue::Date(d) => Some(Value::Date(grafeo_common::types::Date::from_days(
-            d.days as i32,
-        ))),
+        BoltValue::Date(d) => i32::try_from(d.days)
+            .ok()
+            .map(|days| Value::Date(grafeo_common::types::Date::from_days(days))),
         BoltValue::Time(t) => grafeo_common::types::Time::from_nanos(t.nanoseconds as u64)
             .map(|time| Value::Time(time.with_offset(t.tz_offset_seconds as i32))),
         BoltValue::LocalTime(t) => {
             grafeo_common::types::Time::from_nanos(t.nanoseconds as u64).map(Value::Time)
         }
-        BoltValue::Duration(d) => Some(Value::Duration(grafeo_common::types::Duration::new(
-            d.months,
-            d.days,
-            d.seconds * 1_000_000_000 + d.nanoseconds,
-        ))),
-        BoltValue::LocalDateTime(dt) => dt
+        BoltValue::Duration(d) => d
             .seconds
-            .checked_mul(1_000_000)
-            .and_then(|micros| micros.checked_add(dt.nanoseconds / 1_000))
+            .checked_mul(1_000_000_000)
+            .and_then(|nanos| nanos.checked_add(d.nanoseconds))
+            .map(|nanos| {
+                Value::Duration(grafeo_common::types::Duration::new(d.months, d.days, nanos))
+            }),
+        BoltValue::LocalDateTime(dt) => epoch_micros(dt.seconds, dt.nanoseconds)
             .map(|micros| Value::Timestamp(grafeo_common::types::Timestamp::from_micros(micros))),
+        BoltValue::DateTime(dt) => zoned(dt.seconds, dt.nanoseconds, dt.tz_offset_seconds),
+        // Without a time zone database only UTC's own names have a known offset.
+        BoltValue::DateTimeZoneId(dt) => match dt.tz_id.as_str() {
+            "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT" | "Z" => zoned(dt.seconds, dt.nanoseconds, 0),
+            zone => {
+                return Err(format!(
+                    "a DateTime in time zone '{zone}' (grafeo keeps a UTC offset, not a zone)"
+                ));
+            }
+        },
         BoltValue::Point2D(p) => bolt_point(p.srid, p.x, p.y, None),
         BoltValue::Point3D(p) => bolt_point(p.srid, p.x, p.y, Some(p.z)),
-        // Graph structures and zoned datetimes not yet supported as query parameters
-        _ => None,
-    }
+        BoltValue::Node(_) => return Err("a Node".to_string()),
+        BoltValue::Relationship(_) | BoltValue::UnboundRelationship(_) => {
+            return Err("a Relationship".to_string());
+        }
+        BoltValue::Path(_) => return Err("a Path".to_string()),
+    };
+    converted.ok_or_else(|| value.to_string())
+}
+
+/// Microseconds since the epoch from Bolt's seconds and nanoseconds; `None`
+/// past what a timestamp holds.
+fn epoch_micros(seconds: i64, nanoseconds: i64) -> Option<i64> {
+    seconds
+        .checked_mul(1_000_000)?
+        .checked_add(nanoseconds / 1_000)
+}
+
+/// The zoned datetime of a Bolt 5 DateTime (UTC seconds and an offset);
+/// `None` past a timestamp's range or for an offset beyond 18 hours.
+fn zoned(seconds: i64, nanoseconds: i64, offset_seconds: i64) -> Option<grafeo_common::Value> {
+    use grafeo_common::types::{Timestamp, ZonedDatetime};
+    let offset = i32::try_from(offset_seconds)
+        .ok()
+        .filter(|offset| offset.abs() <= 18 * 3600)?;
+    let micros = epoch_micros(seconds, nanoseconds)?;
+    Some(grafeo_common::Value::ZonedDatetime(
+        ZonedDatetime::from_timestamp_offset(Timestamp::from_micros(micros), offset),
+    ))
 }
 
 /// The point a Bolt point structure stands for; `None` for an SRID grafeo
@@ -345,13 +387,21 @@ pub fn bolt_to_grafeo_common(value: &BoltValue) -> grafeo_common::Value {
     bolt_to_grafeo(value).unwrap_or(grafeo_common::Value::Null)
 }
 
-/// Converts a map of Bolt parameter values to Grafeo values.
+/// Converts a map of Bolt parameter values to Grafeo values. A value grafeo
+/// cannot represent is a client error naming the parameter: dropping it left
+/// the statement failing with a misleading `Missing parameter`.
 pub fn convert_params(
     params: &HashMap<String, BoltValue>,
-) -> HashMap<String, grafeo_common::Value> {
+) -> Result<HashMap<String, grafeo_common::Value>, BoltError> {
     params
         .iter()
-        .filter_map(|(k, v)| bolt_to_grafeo(v).map(|gv| (k.clone(), gv)))
+        .map(|(name, value)| {
+            let converted = bolt_to_grafeo(value).map_err(|what| BoltError::Query {
+                code: boltr::status::REQUEST_INVALID.to_string(),
+                message: format!("parameter ${name} holds {what}, which grafeo cannot represent"),
+            })?;
+            Ok((name.clone(), converted))
+        })
         .collect()
 }
 
@@ -421,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn bolt_to_grafeo_unsupported_returns_none() {
+    fn bolt_to_grafeo_refuses_a_node() {
         // Graph structures are results, not parameter values
         let bolt = BoltValue::Node(boltr::types::BoltNode {
             id: 1,
@@ -429,7 +479,7 @@ mod tests {
             properties: BoltDict::new(),
             element_id: String::new(),
         });
-        assert!(bolt_to_grafeo(&bolt).is_none());
+        assert!(bolt_to_grafeo(&bolt).is_err());
     }
 
     #[test]
@@ -802,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn bolt_to_grafeo_unsupported_graph_types_return_none() {
+    fn bolt_to_grafeo_refuses_graph_structures() {
         // Node, Relationship, Path are not supported as parameters
         let node = BoltValue::Node(boltr::types::BoltNode {
             id: 1,
@@ -810,26 +860,98 @@ mod tests {
             properties: BoltDict::new(),
             element_id: String::new(),
         });
-        assert!(bolt_to_grafeo(&node).is_none());
+        assert!(bolt_to_grafeo(&node).is_err());
     }
 
+    /// A value grafeo cannot represent, alone or inside a list or map, is a
+    /// client error naming the parameter; it used to be dropped silently.
     #[test]
-    fn convert_params_filters_unsupported() {
-        let mut params = HashMap::new();
-        params.insert("good".into(), BoltValue::Integer(1));
-        params.insert(
-            "bad".into(),
-            BoltValue::Node(boltr::types::BoltNode {
-                id: 1,
-                labels: vec![],
-                properties: BoltDict::new(),
-                element_id: String::new(),
-            }),
+    fn convert_params_refuses_what_grafeo_cannot_represent() {
+        let node = BoltValue::Node(boltr::types::BoltNode {
+            id: 1,
+            labels: vec![],
+            properties: BoltDict::new(),
+            element_id: String::new(),
+        });
+        let amsterdam = BoltValue::DateTimeZoneId(boltr::types::BoltDateTimeZoneId {
+            seconds: 0,
+            nanoseconds: 0,
+            tz_id: "Europe/Amsterdam".to_string(),
+        });
+        for (value, what) in [
+            (node.clone(), "a Node"),
+            (BoltValue::List(vec![BoltValue::Integer(1), node]), "a Node"),
+            (
+                BoltValue::Dict(BoltDict::from([("when".to_string(), amsterdam)])),
+                "time zone 'Europe/Amsterdam'",
+            ),
+            (
+                BoltValue::Duration(boltr::types::BoltDuration {
+                    months: 0,
+                    days: 0,
+                    seconds: i64::MAX,
+                    nanoseconds: 0,
+                }),
+                "duration(",
+            ),
+        ] {
+            let params = HashMap::from([
+                ("good".to_string(), BoltValue::Integer(1)),
+                ("bad".to_string(), value),
+            ]);
+            match convert_params(&params) {
+                Err(BoltError::Query { code, message }) => {
+                    assert_eq!(code, "Neo.ClientError.Request.Invalid");
+                    assert!(message.contains("parameter $bad holds "), "{message}");
+                    assert!(message.contains(what), "{message}");
+                }
+                other => panic!("expected a client error, got {other:?}"),
+            }
+        }
+    }
+
+    /// A Bolt 5 DateTime (UTC seconds and an offset) is a zoned datetime and
+    /// goes back out unchanged; a zone id is one only for UTC's own names.
+    #[test]
+    fn zoned_datetimes_round_trip() {
+        use boltr::types::{BoltDateTime, BoltDateTimeZoneId};
+        let datetime = |seconds, tz_offset_seconds| {
+            BoltValue::DateTime(BoltDateTime {
+                seconds,
+                nanoseconds: 123_456_000,
+                tz_offset_seconds,
+            })
+        };
+        for (bolt, text) in [
+            (
+                datetime(1_718_427_600, 19_800),
+                "2024-06-15T10:30:00.123456+05:30",
+            ),
+            (
+                datetime(1_718_476_200, -28_800),
+                "2024-06-15T10:30:00.123456-08:00",
+            ),
+        ] {
+            let value = bolt_to_grafeo(&bolt).unwrap();
+            let grafeo_common::Value::ZonedDatetime(zdt) = value else {
+                panic!("expected a zoned datetime, got {value:?}");
+            };
+            // The text carries the offset; equality alone compares instants.
+            assert_eq!(zdt.to_string(), text);
+            assert_eq!(grafeo_to_bolt(&value), bolt);
+        }
+
+        let utc = BoltValue::DateTimeZoneId(BoltDateTimeZoneId {
+            seconds: 1_718_427_600,
+            nanoseconds: 0,
+            tz_id: "UTC".to_string(),
+        });
+        assert_eq!(
+            bolt_to_grafeo(&utc).map(|v| v.to_string()),
+            Ok("2024-06-15T05:00:00Z".to_string())
         );
-        let result = convert_params(&params);
-        assert_eq!(result.len(), 1);
-        assert!(result.contains_key("good"));
-        assert!(!result.contains_key("bad"));
+        // An offset beyond 18 hours is no offset.
+        assert!(bolt_to_grafeo(&datetime(0, 19 * 3600)).is_err());
     }
 
     #[test]
@@ -844,7 +966,7 @@ mod tests {
                 nanoseconds: 123_456_000,
             })
         );
-        assert_eq!(bolt_to_grafeo(&bolt), Some(ts));
+        assert_eq!(bolt_to_grafeo(&bolt), Ok(ts));
         // Before the epoch the nanoseconds stay within the second.
         let before = grafeo_common::Value::Timestamp(Timestamp::from_micros(-1));
         let bolt = grafeo_to_bolt(&before);
@@ -855,13 +977,13 @@ mod tests {
                 nanoseconds: 999_999_000,
             })
         );
-        assert_eq!(bolt_to_grafeo(&bolt), Some(before));
+        assert_eq!(bolt_to_grafeo(&bolt), Ok(before));
         // Seconds no timestamp holds are refused, not wrapped.
         let huge = BoltValue::LocalDateTime(boltr::types::BoltLocalDateTime {
             seconds: i64::MAX,
             nanoseconds: 0,
         });
-        assert_eq!(bolt_to_grafeo(&huge), None);
+        assert!(bolt_to_grafeo(&huge).is_err());
     }
 
     #[test]
@@ -905,7 +1027,7 @@ mod tests {
             ),
         ] {
             assert_eq!(grafeo_to_bolt(&value), bolt, "{value}");
-            assert_eq!(bolt_to_grafeo(&bolt), Some(value));
+            assert_eq!(bolt_to_grafeo(&bolt), Ok(value));
         }
         // An unknown SRID, a 2D structure for a 3D system and a latitude out
         // of range are no points.
@@ -926,14 +1048,14 @@ mod tests {
                 y: 95.0,
             }),
         ] {
-            assert_eq!(bolt_to_grafeo(&refused), None, "{refused:?}");
+            assert!(bolt_to_grafeo(&refused).is_err(), "{refused:?}");
         }
     }
 
     #[test]
     fn convert_params_empty() {
         let params = HashMap::new();
-        let result = convert_params(&params);
+        let result = convert_params(&params).unwrap();
         assert!(result.is_empty());
     }
 
@@ -946,7 +1068,7 @@ mod tests {
             BoltValue::Date(boltr::types::BoltDate { days: 1 }),
         );
 
-        let result = convert_params(&params);
+        let result = convert_params(&params).unwrap();
         assert_eq!(result.len(), 2);
         assert!(result.contains_key("name"));
         assert!(result.contains_key("date"));

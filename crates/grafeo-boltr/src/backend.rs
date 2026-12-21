@@ -353,7 +353,7 @@ impl BoltBackend for GrafeoBackend {
         let statement = query.to_owned();
         let audit_stmt = statement.clone();
         let audit_session = session_arc.clone();
-        let params = convert_params(parameters);
+        let params = convert_params(parameters)?;
 
         // Grafeo extension: language selection via extra dict. Neo4j drivers
         // cannot set it, so Bolt runs Cypher unless the client names another.

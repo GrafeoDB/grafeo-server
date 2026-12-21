@@ -11044,3 +11044,63 @@ async fn bolt_sends_a_zoned_datetime_as_its_utc_instant() {
     }
     session.close().await.unwrap();
 }
+
+/// A zoned datetime parameter (a Python aware datetime, a JS driver
+/// DateTime) arrives as one; it used to be dropped, so the statement failed
+/// with `Missing parameter: $v`. A zone grafeo cannot hold is a client error
+/// that names the parameter.
+#[cfg(feature = "bolt")]
+#[tokio::test]
+async fn bolt_takes_zoned_datetime_parameters() {
+    use boltr::types::{BoltDateTime, BoltDateTimeZoneId, BoltDict, BoltValue};
+    let (_http, bolt_addr) = spawn_server_with_bolt().await;
+    let mut session = boltr::client::BoltSession::connect(bolt_addr)
+        .await
+        .unwrap();
+    let aware = BoltValue::DateTime(BoltDateTime {
+        seconds: 1_718_427_600,
+        nanoseconds: 0,
+        tz_offset_seconds: 19_800,
+    });
+    let utc = BoltValue::DateTimeZoneId(BoltDateTimeZoneId {
+        seconds: 1_718_427_600,
+        nanoseconds: 0,
+        tz_id: "UTC".to_string(),
+    });
+    let params =
+        std::collections::HashMap::from([("v".to_string(), aware.clone()), ("u".to_string(), utc)]);
+    let result = session
+        .run_with_params(
+            "RETURN $v AS v, $v = datetime('2024-06-15T10:30:00+05:30') AS same, $u = $v AS instant",
+            params,
+            BoltDict::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.records[0],
+        vec![aware, BoltValue::Boolean(true), BoltValue::Boolean(true)]
+    );
+
+    let amsterdam = std::collections::HashMap::from([(
+        "v".to_string(),
+        BoltValue::DateTimeZoneId(BoltDateTimeZoneId {
+            seconds: 1_718_427_600,
+            nanoseconds: 0,
+            tz_id: "Europe/Amsterdam".to_string(),
+        }),
+    )]);
+    match session
+        .run_with_params("RETURN $v AS v", amsterdam, BoltDict::new())
+        .await
+    {
+        Err(boltr::BoltError::Query { code, message }) => {
+            assert_eq!(code, "Neo.ClientError.Request.Invalid");
+            assert!(
+                message.contains("$v") && message.contains("Europe/Amsterdam"),
+                "{message}"
+            );
+        }
+        other => panic!("expected a client error, got {other:?}"),
+    }
+}
