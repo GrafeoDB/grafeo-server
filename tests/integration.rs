@@ -11011,3 +11011,36 @@ async fn a_transaction_statement_past_its_timeout_stops_and_frees_the_transactio
         started.elapsed()
     );
 }
+
+/// A zoned datetime reaches a driver as its instant: Bolt 5 counts DateTime
+/// seconds in UTC, so 10:30+05:30 is 05:00 UTC. They used to be the local
+/// wall clock, which drivers showed as 16:00+05:30.
+#[cfg(feature = "bolt")]
+#[tokio::test]
+async fn bolt_sends_a_zoned_datetime_as_its_utc_instant() {
+    use boltr::types::{BoltDateTime, BoltDict, BoltValue};
+    let (_http, bolt_addr) = spawn_server_with_bolt().await;
+    let mut session = boltr::client::BoltSession::connect(bolt_addr)
+        .await
+        .unwrap();
+    let expected = BoltValue::DateTime(BoltDateTime {
+        seconds: 1_718_427_600,
+        nanoseconds: 0,
+        tz_offset_seconds: 19_800,
+    });
+    let gql = BoltDict::from([("language".to_string(), BoltValue::String("gql".into()))]);
+    for (statement, extra) in [
+        (
+            "RETURN datetime('2024-06-15T10:30:00+05:30')",
+            BoltDict::new(),
+        ),
+        ("RETURN ZONED_DATETIME('2024-06-15T10:30:00+05:30')", gql),
+    ] {
+        let result = session
+            .run_with_params(statement, std::collections::HashMap::new(), extra)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+        assert_eq!(result.records[0][0], expected, "{statement}");
+    }
+    session.close().await.unwrap();
+}

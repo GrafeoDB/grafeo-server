@@ -77,16 +77,13 @@ pub fn grafeo_to_bolt(value: &grafeo_common::Value) -> BoltValue {
         Value::Vector(v) => {
             BoltValue::List(v.iter().map(|f| BoltValue::Float(f64::from(*f))).collect())
         }
+        // Bolt 5's DateTime counts the seconds of the instant in UTC, not the
+        // local wall clock; the offset only says how to show it.
         Value::ZonedDatetime(zdt) => {
-            let local_date = zdt.to_local_date();
-            let local_time = zdt.to_local_time();
-            let epoch_days = i64::from(local_date.as_days());
-            let nanos_of_day = local_time.as_nanos() as i64;
-            let epoch_seconds = epoch_days * 86400 + nanos_of_day / 1_000_000_000;
-            let nanoseconds = nanos_of_day % 1_000_000_000;
+            let micros = zdt.as_timestamp().as_micros();
             BoltValue::DateTime(boltr::types::BoltDateTime {
-                seconds: epoch_seconds,
-                nanoseconds,
+                seconds: micros.div_euclid(1_000_000),
+                nanoseconds: micros.rem_euclid(1_000_000) * 1_000,
                 tz_offset_seconds: i64::from(zdt.offset_seconds()),
             })
         }
@@ -515,16 +512,33 @@ mod tests {
         }
     }
 
+    /// The seconds are the instant's in UTC (Bolt 5); they used to be the
+    /// local wall clock's, so drivers showed 10:30+05:30 as 16:00+05:30.
     #[test]
     fn zoned_datetime_encodes_to_bolt_datetime() {
-        let zdt = grafeo_common::types::ZonedDatetime::parse("2024-06-15T10:30:00+05:30").unwrap();
-        let bolt = grafeo_to_bolt(&grafeo_common::Value::ZonedDatetime(zdt));
-        let BoltValue::DateTime(dt) = &bolt else {
-            panic!("expected BoltValue::DateTime");
+        use boltr::types::BoltDateTime;
+        let bolt = |text| {
+            let zdt = grafeo_common::types::ZonedDatetime::parse(text).unwrap();
+            grafeo_to_bolt(&grafeo_common::Value::ZonedDatetime(zdt))
         };
-        assert_eq!(dt.tz_offset_seconds, 19800); // 5h30m in seconds
-        // Verify the epoch math: seconds + nanoseconds should reconstruct the local time
-        assert_eq!(dt.nanoseconds, 0); // no sub-second component
+        for (text, seconds, nanoseconds, tz_offset_seconds) in [
+            // 05:00 UTC
+            ("2024-06-15T10:30:00+05:30", 1_718_427_600, 0, 19_800),
+            // 18:30 UTC
+            ("2024-06-15T10:30:00-08:00", 1_718_476_200, 0, -28_800),
+            // Before the epoch the nanoseconds stay within the second.
+            ("1969-12-31T23:59:59.5+00:00", -1, 500_000_000, 0),
+        ] {
+            assert_eq!(
+                bolt(text),
+                BoltValue::DateTime(BoltDateTime {
+                    seconds,
+                    nanoseconds,
+                    tz_offset_seconds,
+                }),
+                "{text}"
+            );
+        }
     }
 
     #[test]
