@@ -13,7 +13,7 @@
     "minimatch": "11.0.20"
   },
   "dependencies": {
-    "@grafeo-db/ui": "^0.6.0",
+    "@grafeo-db/ui": "^0.6.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-router-dom": "^7.18.8"
