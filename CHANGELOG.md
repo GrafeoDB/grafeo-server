@@ -51,6 +51,8 @@ Requests that ran on 0.6.3 and now fail or answer differently.
 - **Startup says what is wrong**: `--tls-cert` on a build without TLS, an unknown `--log-level`, a `--host` that is neither an IP address nor `localhost`, a port in use and an unreadable certificate stop the server with a message, where they served plain HTTP, were ignored or panicked. A GWP or Bolt listener that fails stops the server too.
 - **An empty credential variable counts as unset**: `GRAFEO_AUTH_TOKEN=` (as Compose forwards an unset value) no longer starts a server that refuses every request; with no other credential the exposure check refuses to start on 0.0.0.0.
 - **The Docker images keep their settings when given arguments**: host, port and data directory are `GRAFEO_HOST`, `GRAFEO_PORT` and `GRAFEO_DATA_DIR` in the image, where its `CMD` passed them, so `docker run grafeo/grafeo-server --read-only` still listens on 0.0.0.0 and keeps `/data`. The healthcheck follows `GRAFEO_PORT` and HTTPS, and the GWP and Bolt images check their port.
+- **`--max-body-size 0` is the 2 MB default**: as its help says, where it refused every request body.
+- **`POST /db` reads a type and a mode as responses write them**: `"storage_mode": "persistent"` and `"database_type": "rdf"` work, where only `Persistent` and `Rdf` did and the lowercase got a 422.
 - **`/ready` needs no token**: a Kubernetes readiness probe sends none, as for `/health`.
 - **The default database's `database_type` is `lpg`**: in lowercase, as for every other database, where the database opened at startup said `LPG`.
 - **A new database keeps off the copy 0.6.3 opens**: `POST /db` refuses a name whose directory holds `data.grafeo.pre-0.6.4`, which may be the only copy an older server can open.
@@ -67,6 +69,7 @@ Requests that ran on 0.6.3 and now fail or answer differently.
 
 - **A browser page's write needs a trusted `Origin` host**: where a write or WebSocket from the server's own page needs a trusted `Host` (a server without credentials, or a Basic login), the host in its `Origin` must be trusted too (loopback, `--host`, an IP address or a `--trusted-hosts` name), unless `--cors-origins` lists the origin. Behind a proxy that rewrites `Host` to a trusted name, add the public name to `--trusted-hosts`; such a proxy let a DNS-rebinding page write under its own name.
 - **HTTPS prefers a post-quantum key exchange**: with `--tls-cert` and `--tls-key` the HTTP listener runs on rustls's aws-lc-rs provider and offers the hybrid `X25519MLKEM768` first, where it ran on ring, which rustls 0.23.48 deprecated for lacking post-quantum algorithms. A client without ML-KEM gets a classical key exchange, as before.
+- **A request can shorten the query timeout, not lift it**: a `timeout_ms` longer than `--query-timeout` runs under the server's timeout, and `timeout_ms: 0` is the server's timeout, where both let any client run a query past the operator's limit.
 - **`--help` keeps secrets out**: it no longer shows the values of `GRAFEO_AUTH_TOKEN` and `GRAFEO_AUTH_PASSWORD` from the environment.
 - **A server without credentials refuses a request that names no host**: an HTTP/1.0 request with neither `Host` nor an authority gets 403 `untrusted_host` (`/health` and `/ready` aside), and the Studio's pages answer only on trusted names, as the API does. Both were answered under any name.
 
