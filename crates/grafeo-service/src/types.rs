@@ -33,14 +33,19 @@ pub struct CreateDatabaseRequest {
 pub enum DatabaseType {
     /// Labeled Property Graph (default). Supports GQL, Cypher, Gremlin, GraphQL.
     #[default]
+    #[serde(alias = "lpg", alias = "LPG")]
     Lpg,
     /// RDF triple store. Supports SPARQL.
+    #[serde(alias = "rdf", alias = "RDF")]
     Rdf,
     /// RDF with OWL ontology loaded from schema file.
+    #[serde(alias = "owl-schema")]
     OwlSchema,
     /// RDF with RDFS schema loaded from schema file.
+    #[serde(alias = "rdfs-schema")]
     RdfsSchema,
     /// LPG with JSON Schema constraints.
+    #[serde(alias = "json-schema")]
     JsonSchema,
 }
 
@@ -81,8 +86,10 @@ impl std::fmt::Display for DatabaseType {
 pub enum StorageMode {
     /// Fast, ephemeral storage. Data lost on restart.
     #[default]
+    #[serde(alias = "in-memory")]
     InMemory,
     /// WAL-backed durable storage. Requires --data-dir.
+    #[serde(alias = "persistent")]
     Persistent,
 }
 
@@ -1138,6 +1145,35 @@ mod tests {
     #[test]
     fn storage_mode_default_is_in_memory() {
         assert_eq!(StorageMode::default(), StorageMode::InMemory);
+    }
+
+    #[test]
+    fn a_request_may_spell_types_and_modes_as_responses_do() {
+        for (text, ty) in [
+            ("\"Lpg\"", DatabaseType::Lpg),
+            ("\"lpg\"", DatabaseType::Lpg),
+            ("\"rdf\"", DatabaseType::Rdf),
+            ("\"owl-schema\"", DatabaseType::OwlSchema),
+            ("\"rdfs-schema\"", DatabaseType::RdfsSchema),
+            ("\"json-schema\"", DatabaseType::JsonSchema),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<DatabaseType>(text).unwrap(),
+                ty,
+                "{text}"
+            );
+        }
+        for (text, mode) in [
+            ("\"Persistent\"", StorageMode::Persistent),
+            ("\"persistent\"", StorageMode::Persistent),
+            ("\"in-memory\"", StorageMode::InMemory),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<StorageMode>(text).unwrap(),
+                mode,
+                "{text}"
+            );
+        }
     }
 
     #[test]

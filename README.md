@@ -158,7 +158,7 @@ A query past `--query-timeout` stops and answers 504 `timeout`.
 
 ### Databases
 
-A server starts with the `default` database, which is persistent when `--data-dir` is set. `POST /db` creates another one, in memory unless the request sets `"storage_mode": "Persistent"` (which needs `--data-dir`). A query picks a database with its `database` field.
+A server starts with the `default` database, which is persistent when `--data-dir` is set. `POST /db` creates another one, in memory unless the request sets `"storage_mode": "persistent"` (which needs `--data-dir`). A query picks a database with its `database` field.
 
 ```bash
 # In memory (the default)
@@ -169,7 +169,7 @@ curl -X POST http://localhost:7474/db \
 # Persistent, stored under --data-dir
 curl -X POST http://localhost:7474/db \
   -H "Content-Type: application/json" \
-  -d '{"name": "sales", "storage_mode": "Persistent"}'
+  -d '{"name": "sales", "storage_mode": "persistent"}'
 # {"name": "sales", "node_count": 0, "edge_count": 0, "persistent": true, "database_type": "lpg"}
 
 # Query it
