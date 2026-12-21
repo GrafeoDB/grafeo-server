@@ -316,7 +316,8 @@ fn bolt_to_grafeo(value: &BoltValue) -> Result<grafeo_common::Value, String> {
             .ok()
             .map(|days| Value::Date(grafeo_common::types::Date::from_days(days))),
         BoltValue::Time(t) => grafeo_common::types::Time::from_nanos(t.nanoseconds as u64)
-            .map(|time| Value::Time(time.with_offset(t.tz_offset_seconds as i32))),
+            .zip(utc_offset(t.tz_offset_seconds))
+            .map(|(time, offset)| Value::Time(time.with_offset(offset))),
         BoltValue::LocalTime(t) => {
             grafeo_common::types::Time::from_nanos(t.nanoseconds as u64).map(Value::Time)
         }
@@ -351,21 +352,32 @@ fn bolt_to_grafeo(value: &BoltValue) -> Result<grafeo_common::Value, String> {
 }
 
 /// Microseconds since the epoch from Bolt's seconds and nanoseconds; `None`
-/// past what a timestamp holds.
+/// past what a timestamp holds, or for nanoseconds outside a second.
 fn epoch_micros(seconds: i64, nanoseconds: i64) -> Option<i64> {
+    if !(0..1_000_000_000).contains(&nanoseconds) {
+        return None;
+    }
     seconds
         .checked_mul(1_000_000)?
         .checked_add(nanoseconds / 1_000)
 }
 
+/// A UTC offset in seconds as grafeo keeps it: at most 18 hours either way.
+fn utc_offset(seconds: i64) -> Option<i32> {
+    i32::try_from(seconds)
+        .ok()
+        .filter(|offset| offset.unsigned_abs() <= 18 * 3600)
+}
+
 /// The zoned datetime of a Bolt 5 DateTime (UTC seconds and an offset);
-/// `None` past a timestamp's range or for an offset beyond 18 hours.
+/// `None` past a timestamp's range, its local time included, or for an
+/// offset beyond 18 hours.
 fn zoned(seconds: i64, nanoseconds: i64, offset_seconds: i64) -> Option<grafeo_common::Value> {
     use grafeo_common::types::{Timestamp, ZonedDatetime};
-    let offset = i32::try_from(offset_seconds)
-        .ok()
-        .filter(|offset| offset.abs() <= 18 * 3600)?;
+    let offset = utc_offset(offset_seconds)?;
     let micros = epoch_micros(seconds, nanoseconds)?;
+    // grafeo adds the offset to show the local time
+    micros.checked_add(i64::from(offset) * 1_000_000)?;
     Some(grafeo_common::Value::ZonedDatetime(
         ZonedDatetime::from_timestamp_offset(Timestamp::from_micros(micros), offset),
     ))
@@ -950,8 +962,11 @@ mod tests {
             bolt_to_grafeo(&utc).map(|v| v.to_string()),
             Ok("2024-06-15T05:00:00Z".to_string())
         );
-        // An offset beyond 18 hours is no offset.
+        // An offset beyond 18 hours is no offset, also one no i32 can negate,
+        // and the local time must fit a timestamp as well.
         assert!(bolt_to_grafeo(&datetime(0, 19 * 3600)).is_err());
+        assert!(bolt_to_grafeo(&datetime(0, i64::from(i32::MIN))).is_err());
+        assert!(bolt_to_grafeo(&datetime(i64::MAX / 1_000_000, 18 * 3600)).is_err());
     }
 
     #[test]
@@ -978,12 +993,18 @@ mod tests {
             })
         );
         assert_eq!(bolt_to_grafeo(&bolt), Ok(before));
-        // Seconds no timestamp holds are refused, not wrapped.
-        let huge = BoltValue::LocalDateTime(boltr::types::BoltLocalDateTime {
-            seconds: i64::MAX,
-            nanoseconds: 0,
-        });
-        assert!(bolt_to_grafeo(&huge).is_err());
+        // Seconds no timestamp holds are refused, not wrapped, and nanoseconds
+        // outside a second are refused, not carried into the seconds.
+        for (seconds, nanoseconds) in [(i64::MAX, 0), (0, 1_000_000_000), (0, -1)] {
+            let bolt = BoltValue::LocalDateTime(boltr::types::BoltLocalDateTime {
+                seconds,
+                nanoseconds,
+            });
+            assert!(
+                bolt_to_grafeo(&bolt).is_err(),
+                "{seconds} s {nanoseconds} ns"
+            );
+        }
     }
 
     #[test]
