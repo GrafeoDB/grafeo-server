@@ -32,7 +32,7 @@ grafeo-boltr = { path = "crates/grafeo-boltr" }
 # External protocol crates
 # 0.5: Bolt 5.6 and 5.7, FAILURE's gql_status, `status` codes; 0.4: the validator gets the LOGON's
 # peer address (audited `source_ip`); 0.3.1 set TCP_NODELAY; 0.3 fixed the RESET authentication bypass.
-boltr = "0.5"
+boltr = "0.5.1"
 # 0.5.2: codes for an unavailable database and a timeout; 0.5.0: `ef` on hybrid search; 0.4.0 put
 # admin and search calls in a session.
 gwp = "0.5.2"

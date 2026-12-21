@@ -436,9 +436,9 @@ dependencies = [
 
 [[package]]
 name = "boltr"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3ec0ecc1449281968bd305ddeac241f7b3f899ba1a25bebfe04922010b9512f"
+checksum = "72db5013c48e0c4ae0001ce53344a95e4525d255ff018b29eb23fe8b65881aaa"
 dependencies = [
  "async-trait",
  "bytes",

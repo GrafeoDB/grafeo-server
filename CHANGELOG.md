@@ -88,7 +88,7 @@ Requests that ran on 0.6.3 and now fail or answer differently.
 
 - **grafeo-engine and grafeo-common 0.6.4** (pinned `=0.6.4`, from 0.6.3): points and query warnings; `||` with a value that is not a string raises `22G12`, a value where a pattern needs a node fails with `GRAFEO-Q002`, and a result larger than the query memory limit fails with `GRAFEO-S001`. See the engine's [0.6.4 changelog](https://github.com/GrafeoDB/grafeo/blob/main/CHANGELOG.md) for every change.
 - **gwp 0.5.2** (requires `0.5.2`, from 0.5.0): GQLSTATUS `08I01` for an unavailable database and `25I03` for a timeout.
-- **boltr 0.5** (requires `0.5`, from 0.4): Bolt 5.6 and 5.7, a FAILURE's `gql_status`, and Neo4j's status codes as constants.
+- **boltr 0.5.1** (requires `0.5.1`, from 0.4): Bolt 5.6 and 5.7, a FAILURE's `gql_status`, and Neo4j's status codes as constants; a PULL goes out in writes of up to 64 KiB, where each record was a write of its own.
 - **@grafeo-db/ui 0.6.0** (Studio, from 0.2.1): the Studio's forms, selects and dialogs are the package's parts on UI SDK, its graphs are laid out by kosmeo 0.4 in place of ForceAtlas2, and a confirmation is an alert dialog that only its answer or Escape closes. `client/dist` grows from about 1 MB to 3.9 MB; kosmeo's WebAssembly layout engine (1.2 MB) loads only when a graph is drawn, and the 3D view (0.6 MB) only in 3D.
 - **sysinfo 0.40 and rustls 0.23.49** (from 0.39 and 0.23.46), with the other dependencies updated: the Studio's build tools take cross-spawn 7.1.2 and minimatch 11.0.20, which closes 4 advisories in tools that never reach `client/dist`, and `cargo audit` finds no vulnerability.
 
