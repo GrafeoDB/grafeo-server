@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { api, GrafeoApiError } from "../api/client";
+import { api, GrafeoApiError, hasAuthToken, onUnauthenticated, setAuthToken } from "../api/client";
 import type { RefusedKind } from "../api/client";
 import { settle, useLoaded } from "../hooks/useLoaded";
 import type { DatabaseSchemaResponse, DatabaseSummary, HealthResponse, TokenResponse } from "../types/api";
@@ -21,6 +21,8 @@ export interface ServerContextValue {
   reachable: boolean | null;
   databases: Loaded<DatabaseSummary[]>;
   refreshDatabases(): void;
+  /** Drops a deleted database from the list at once, so nothing asks for it before the new list arrives. */
+  forgetDatabase(name: string): void;
   /** The database queries run on. */
   activeDatabase: string;
   selectDatabase(name: string): void;
@@ -34,6 +36,15 @@ export interface ServerContextValue {
    */
   tokens: Loaded<TokenResponse[] | null>;
   refreshTokens(): void;
+  /**
+   * The token sign-in: on a server that takes tokens and offers no Basic login, `needed` while no token is held or
+   * the server refused the one held (`expired`), and `signedIn` once a token is held. `waiting` while it is not known
+   * yet (no token held, and `/health` has not answered): nothing asks the API meanwhile, so nothing is refused.
+   */
+  tokenSignIn: { needed: boolean; expired: boolean; signedIn: boolean; waiting: boolean };
+  /** Checks `token` with the server and, when it is taken, signs in with it: false when it is not taken. */
+  signIn(token: string): Promise<boolean>;
+  signOut(): void;
 }
 
 /** The token list, or null when the server answers that token management is not configured. */
@@ -55,6 +66,30 @@ export function ServerProvider({ children }: { children: ReactNode }) {
   const [schemaAnswer, setSchemaAnswer] = useState<{ key: string; value: Loaded<DatabaseSchemaResponse> } | null>(null);
   const [schemaTick, setSchemaTick] = useState(0);
   const [databasesTick, setDatabasesTick] = useState(0);
+  const [tokenHeld, setTokenHeld] = useState(hasAuthToken);
+  const [unauthenticated, setUnauthenticated] = useState(false);
+
+  useEffect(() => {
+    onUnauthenticated(() => setUnauthenticated(true));
+    return () => onUnauthenticated(null);
+  }, []);
+
+  // Databases made, filled or deleted elsewhere show when the Studio is looked at again: no polling. Switching back to
+  // the browser tab fires both events, so a second one within a moment is skipped.
+  useEffect(() => {
+    let last = 0;
+    const refresh = () => {
+      if (document.visibilityState !== "visible" || Date.now() - last < 1000) return;
+      last = Date.now();
+      setDatabasesTick((t) => t + 1);
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -79,7 +114,22 @@ export function ServerProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  // A server with credentials but no Basic login takes tokens, which a browser can't send by itself: the Studio asks.
+  const takesTokens = health?.auth?.credentials === true && health.auth.basic === false;
+  const tokenSignIn = useMemo(
+    () => ({
+      needed: takesTokens && (!tokenHeld || unauthenticated),
+      expired: takesTokens && tokenHeld && unauthenticated,
+      signedIn: takesTokens && tokenHeld,
+      waiting: !tokenHeld && reachable === null,
+    }),
+    [takesTokens, tokenHeld, unauthenticated, reachable],
+  );
+  // The API is asked once a call can get through; a sign-in asks again for everything
+  const asking = !tokenSignIn.needed && !tokenSignIn.waiting;
+
   useEffect(() => {
+    if (!asking) return;
     let cancelled = false;
     settle(
       api.db.list().then((res) => res.databases),
@@ -88,7 +138,7 @@ export function ServerProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [databasesTick]);
+  }, [databasesTick, asking]);
 
   // A stored database that no longer exists gives way to the first one listed.
   const activeDatabase =
@@ -99,6 +149,7 @@ export function ServerProvider({ children }: { children: ReactNode }) {
       : storedDatabase;
 
   useEffect(() => {
+    if (!asking) return;
     let cancelled = false;
     const key = `${activeDatabase}
 ${schemaTick}`;
@@ -106,7 +157,7 @@ ${schemaTick}`;
     return () => {
       cancelled = true;
     };
-  }, [activeDatabase, schemaTick]);
+  }, [activeDatabase, schemaTick, asking]);
   const schema = useMemo<Loaded<DatabaseSchemaResponse>>(
     () =>
       schemaAnswer && schemaAnswer.key.startsWith(`${activeDatabase}
@@ -120,6 +171,10 @@ ${schemaTick}`;
   }, []);
 
   const refreshDatabases = useCallback(() => setDatabasesTick((t) => t + 1), []);
+  const forgetDatabase = useCallback((name: string) => {
+    setDatabases((prev) => (prev.state === "ready" ? { ...prev, data: prev.data.filter((d) => d.name !== name) } : prev));
+    setDatabasesTick((t) => t + 1);
+  }, []);
   const refreshSchema = useCallback(() => setSchemaTick((t) => t + 1), []);
 
   const activeModel = useMemo(() => {
@@ -128,9 +183,26 @@ ${schemaTick}`;
     return type.toLowerCase();
   }, [databases, activeDatabase]);
 
-  // Builds without the auth feature have no token routes at all.
-  const authBuild = health?.features?.server?.includes("auth") ?? false;
-  const [tokens, refreshTokens] = useLoaded(() => (authBuild ? listTokens() : Promise.resolve(null)), [authBuild]);
+  // The server says whether it keeps tokens, so a server without a token store is not asked (and logs no 400). A server
+  // older than 0.6.4 does not say: there only a build with the auth feature has token routes, and the list answers.
+  const keepsTokens = health?.auth ? health.auth.token_store : (health?.features?.server?.includes("auth") ?? false);
+  const [tokens, refreshTokens] = useLoaded(
+    () => (keepsTokens && asking ? listTokens() : Promise.resolve(null)),
+    [keepsTokens, asking],
+  );
+
+  const signIn = useCallback(async (token: string) => {
+    if (!(await api.checkToken(token))) return false;
+    setAuthToken(token);
+    setTokenHeld(true);
+    setUnauthenticated(false);
+    return true;
+  }, []);
+  // A reload drops what this token loaded (results, lists) along with it.
+  const signOut = useCallback(() => {
+    setAuthToken(null);
+    window.location.reload();
+  }, []);
 
   const value = useMemo<ServerContextValue>(
     () => ({
@@ -138,6 +210,7 @@ ${schemaTick}`;
       reachable,
       databases,
       refreshDatabases,
+      forgetDatabase,
       activeDatabase,
       selectDatabase,
       activeModel,
@@ -145,8 +218,14 @@ ${schemaTick}`;
       refreshSchema,
       tokens,
       refreshTokens,
+      tokenSignIn,
+      signIn,
+      signOut,
     }),
-    [health, reachable, databases, refreshDatabases, activeDatabase, selectDatabase, activeModel, schema, refreshSchema, tokens, refreshTokens],
+    [
+      health, reachable, databases, refreshDatabases, forgetDatabase, activeDatabase, selectDatabase, activeModel, schema,
+      refreshSchema, tokens, refreshTokens, tokenSignIn, signIn, signOut,
+    ],
   );
   return <ServerContext.Provider value={value}>{children}</ServerContext.Provider>;
 }

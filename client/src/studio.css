@@ -13,6 +13,15 @@ body {
   background: var(--gu-background);
 }
 
+/* Scrollbars, form controls and other browser-drawn parts follow the theme */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
 /* ---------- Workbench ---------- */
 
 /* The main area: the graph or another view of the result, with the floating view switch over it */
@@ -47,6 +56,73 @@ body {
 
 .st-editor {
   display: contents;
+}
+
+.st-editor-body:not([hidden]) {
+  display: contents;
+}
+
+/* A phone after a run: the editor and its parameters folded to one line, the query's start (a control that opens
+   them again) and Run, in line with the editor's toolbar */
+.st-fold {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+}
+
+.st-fold-open {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: var(--gu-density-compact-control);
+  padding: 0 10px;
+  border: 1px solid var(--gu-border);
+  border-radius: var(--gu-radius-control);
+  background: var(--gu-background);
+  color: var(--gu-muted-foreground);
+  font: 400 12px/1 var(--gu-font-ui);
+  text-align: left;
+  cursor: pointer;
+}
+
+.st-fold-open:hover {
+  border-color: var(--gu-border-strong);
+}
+
+.st-fold-open:focus-visible {
+  outline: var(--gu-focus-width) solid var(--gu-ring);
+  outline-offset: var(--gu-focus-offset);
+}
+
+.st-fold-query {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--gu-foreground);
+  font: 400 13px/1 var(--gu-font-mono);
+  font-variant-ligatures: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.st-fold-count {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.st-fold-open svg {
+  flex: none;
+}
+
+/* The query's parameters under the editor, in line with its toolbar; past a few rows they scroll, so the graph keeps
+   its room */
+.st-editor .gu-params {
+  max-height: 40vh;
+  padding: 0 12px 8px;
+  overflow-y: auto;
 }
 
 /* Server rows in the sidebar */
@@ -89,10 +165,23 @@ body {
   font-variant-ligatures: none;
 }
 
-/* Phone width: the status bar keeps state, counts and timing; the host is on the Databases page */
+/* Phone width: the status bar keeps state, counts and timing; the host is on the Databases page. The parameters
+   scroll sooner, so the graph keeps a usable height under the editor */
 @media (max-width: 600px) {
   .gu-statusbar-end .gu-status-item:last-child {
     display: none;
+  }
+
+  .st-editor .gu-params {
+    max-height: 25vh;
+  }
+}
+
+/* A phone keeps the selection table's name in its head, which starts folded: it says what the fold holds (the
+   results' head drops its name for the tabs) */
+@media (max-width: 480px) {
+  .gu-results-header:not(:has(.gu-results-tabs)) > .gu-eyebrow {
+    display: block;
   }
 }
 
@@ -102,27 +191,27 @@ body {
   font-size: 12px;
 }
 
+.st-note-error {
+  color: var(--gu-status-error);
+}
+
 /* ---------- Pages ---------- */
 
 .st-muted {
   color: var(--gu-muted-foreground);
 }
 
-.st-link-button {
-  padding: 0;
-  border: 0;
-  background: none;
+.st-link {
   color: var(--gu-link);
-  font: inherit;
   font-weight: 500;
-  cursor: pointer;
+  text-decoration: none;
 }
 
-.st-link-button:hover {
+.st-link:hover {
   text-decoration: underline;
 }
 
-.st-link-button:focus-visible {
+.st-link:focus-visible {
   outline: var(--gu-focus-width) solid var(--gu-ring);
   outline-offset: var(--gu-focus-offset);
 }
@@ -314,16 +403,11 @@ body {
   text-decoration: none;
 }
 
-/* Restore to a point in time */
+/* A line with its action beside it */
 .st-field-row {
   display: flex;
   gap: 8px;
   align-items: center;
-}
-
-.st-epoch {
-  width: 140px;
-  font-variant-numeric: tabular-nums;
 }
 
 .st-hint {
@@ -335,46 +419,24 @@ body {
   color: var(--gu-foreground);
 }
 
-.st-picks {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 10px;
+/* The token sign-in: one field and its action, at a form's width */
+.st-signin {
+  max-width: 520px;
 }
 
-.st-pick {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 24px;
-  padding: 0 8px;
-  border: 1px solid var(--gu-border);
-  border-radius: var(--gu-radius-control);
-  background: none;
-  color: var(--gu-muted-foreground);
-  font: 400 11.5px/1 var(--gu-font-mono);
-  font-variant-ligatures: none;
-  cursor: pointer;
+/* Restore to a point in time: the epoch, the backups to pick it from, the action */
+.st-epoch-form {
+  max-width: 520px;
 }
 
-.st-pick b {
-  color: var(--gu-foreground);
-  font-weight: 400;
+/* An epoch is a short number, and the backups sit at their own width */
+.st-epoch-form input {
+  width: 160px;
+  font-variant-numeric: tabular-nums;
 }
 
-.st-pick:hover,
-.st-pick-on {
-  border-color: var(--gu-border-strong);
-  color: var(--gu-foreground);
-}
-
-.st-pick-on {
-  background: var(--gu-selected);
-}
-
-.st-pick:focus-visible {
-  outline: var(--gu-focus-width) solid var(--gu-ring);
-  outline-offset: var(--gu-focus-offset);
+.st-epoch-form .gu-choice {
+  justify-self: start;
 }
 
 /* Danger zone */
@@ -489,98 +551,35 @@ body {
 
 /* ---------- Dialog fields ---------- */
 
-.st-fields {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.st-field-label {
-  font-size: 12.5px;
-  font-weight: 500;
-}
-
-.st-checks {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 14px;
-  margin-top: 4px;
-}
-
-.st-check {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  font: 400 12px/1.4 var(--gu-font-mono);
-  font-variant-ligatures: none;
-}
-
-.st-check input {
-  margin: 0;
-  accent-color: var(--gu-primary);
-}
-
 .st-error {
   margin: 0;
   color: var(--gu-status-error);
   font-size: 12.5px;
 }
 
-/* "More options": a disclosure under the one required field */
+/* "More options": a fold under the one required field */
 .st-more {
-  border-top: 1px solid var(--gu-border);
   padding-top: 10px;
+  border-top: 1px solid var(--gu-border);
 }
 
-.st-more > summary {
-  color: var(--gu-foreground);
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
+.st-more-body {
+  gap: 16px;
+  padding-top: 8px;
 }
 
-.st-more > summary:focus-visible {
-  outline: var(--gu-focus-width) solid var(--gu-ring);
-  outline-offset: var(--gu-focus-offset);
+/* A section's name, then its tier, on one row per section */
+.st-tiers {
+  display: grid;
+  gap: 6px;
 }
 
-.st-group {
-  margin: 12px 0 0;
-  padding: 0;
-  border: 0;
-}
-
-.st-group > legend {
-  padding: 0;
-  margin-bottom: 8px;
-  color: var(--gu-muted-foreground);
-  font: 500 11px/1.4 var(--gu-font-mono);
-  font-variant-ligatures: none;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
-.st-group .st-fields {
-  gap: 10px;
-}
-
-.st-inline {
-  display: flex;
-  gap: 8px;
+.st-tiers .gu-select {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 160px;
   align-items: center;
-  font-size: 12.5px;
 }
 
-.st-inline input[type="checkbox"] {
-  margin: 0;
-  accent-color: var(--gu-primary);
-}
-
-.st-tier-label {
-  flex: 0 0 120px;
-  font-size: 12px;
-}
-
-select.gu-input {
-  font-family: var(--gu-font-ui);
+.st-tiers .gu-select-trigger {
+  justify-content: space-between;
 }

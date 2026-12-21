@@ -46,6 +46,33 @@ async function signedIn(browser: Browser, password = PASSWORD): Promise<BrowserC
   return browser.newContext({ httpCredentials: { username: USER, password } });
 }
 
+/**
+ * A Chromium page whose session answers the login prompt itself and counts the prompts. Playwright's
+ * `httpCredentials` answer every challenge, so they can't tell a prompt from the silent retry with a login the browser
+ * already holds. Chromium asks DevTools (`Fetch.authRequired`) only when it holds no login for the challenge's realm,
+ * which is when a user would see the prompt.
+ */
+async function promptCounting(browser: Browser) {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  let prompts = 0;
+  cdp.on("Fetch.requestPaused", ({ requestId }) => {
+    void cdp.send("Fetch.continueRequest", { requestId }).catch(() => {});
+  });
+  cdp.on("Fetch.authRequired", ({ requestId }) => {
+    prompts++;
+    void cdp
+      .send("Fetch.continueWithAuth", {
+        requestId,
+        authChallengeResponse: { response: "ProvideCredentials", username: USER, password: PASSWORD },
+      })
+      .catch(() => {});
+  });
+  await cdp.send("Fetch.enable", { handleAuthRequests: true });
+  return { context, page, prompts: () => prompts };
+}
+
 /** Every API response the page gets, as "METHOD /path STATUS". */
 function recordApi(page: Page): string[] {
   const seen: string[] = [];
@@ -71,7 +98,7 @@ async function expectStudioLoaded(page: Page) {
 }
 
 test.describe("Studio behind Basic auth (#90)", () => {
-  for (const entry of ["/", "/studio/", "/studio/databases"]) {
+  for (const entry of ["/", "/studio/", "/studio/databases", "/studio/databases/default"]) {
     test(`loads its data when opened at ${entry}`, async ({ browser }) => {
       const base = await start({ kind: "basic", user: USER, password: PASSWORD });
       const context = await signedIn(browser);
@@ -87,6 +114,24 @@ test.describe("Studio behind Basic auth (#90)", () => {
       await context.close();
     });
   }
+
+  test("asks for the login once, opened at a deep link", async ({ browser, browserName }) => {
+    test.skip(browserName !== "chromium", "only Chromium tells DevTools when it would show the login prompt");
+    const base = await start({ kind: "basic", user: USER, password: PASSWORD });
+    const { context, page, prompts } = await promptCounting(browser);
+    await page.goto(`${base}/studio/databases/default`);
+    await expectStudioLoaded(page);
+    expect(prompts()).toBe(1);
+    // The API calls outside /studio/ and every way back in reuse that login.
+    await page.reload();
+    await expectStudioLoaded(page);
+    await page.goto(`${base}/`);
+    await expectStudioLoaded(page);
+    await page.goto(`${base}/studio/tokens`);
+    await expectStudioLoaded(page);
+    expect(prompts()).toBe(1);
+    await context.close();
+  });
 
   test("keeps its data after a reload", async ({ browser }) => {
     const base = await start({ kind: "basic", user: USER, password: PASSWORD });
@@ -170,6 +215,8 @@ test.describe("Studio behind Basic auth (#90)", () => {
     const page = await context.newPage();
     await page.goto(`${base}/studio/`);
     await expectStudioLoaded(page);
+    // The browser's login is the sign-in here: no token is asked for.
+    await expect(page.getByLabel("API token")).toHaveCount(0);
     await context.close();
   });
 });
@@ -183,21 +230,84 @@ test.describe("Studio on other authentication modes", () => {
     expect(response?.headers()["content-security-policy"]).toBe("frame-ancestors 'none'");
     await expectStudioLoaded(page);
   });
+});
 
-  test("a token-only server refuses the Studio page", async ({ browser }) => {
-    // The Studio signs in with Basic credentials only; a sign-in for
-    // token-only servers comes with the rebuilt Studio. Until then the page
-    // is refused rather than shown empty.
+/**
+ * A token-only server: a browser can't send a bearer token with a page load, so the Studio's files load without one
+ * and the Studio asks for the token before it calls the API. The token is kept for the browser tab's session only.
+ */
+test.describe("Studio on a token-only server", () => {
+  const SIGN_IN = { name: "Sign in", level: 1 } as const;
+
+  async function signIn(page: Page, token: string) {
+    await page.getByLabel("API token").fill(token);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  }
+
+  test("asks for the token, then loads with it", async ({ page }) => {
     const base = await start({ kind: "token", token: TOKEN });
-    const context = await signedIn(browser);
-    const page = await context.newPage();
     const response = await page.goto(`${base}/studio/`);
-    expect(response?.status()).toBe(401);
+    expect(response?.status()).toBe(200);
     // No Basic prompt: a user name and password could never get through.
     expect(response?.headers()["www-authenticate"]).toBeUndefined();
-    await context.close();
+    await expect(page.getByRole("heading", SIGN_IN)).toBeVisible();
+    await expect(page.getByLabel("API token")).toHaveAttribute("type", "password");
+    await signIn(page, TOKEN);
+    await expectStudioLoaded(page);
+    await expect(page.getByRole("heading", SIGN_IN)).toHaveCount(0);
+    // In the tab's session storage only: never in localStorage or the address.
+    const stored = await page.evaluate(() => ({ local: JSON.stringify(localStorage), session: JSON.stringify(sessionStorage) }));
+    expect(stored.local).not.toContain(TOKEN);
+    expect(stored.session).toContain(TOKEN);
+    expect(page.url()).not.toContain(TOKEN);
+  });
+
+  test("a wrong token is not accepted", async ({ page }) => {
+    const base = await start({ kind: "token", token: TOKEN });
+    await page.goto(`${base}/studio/`);
+    await signIn(page, "wrong-token");
+    await expect(page.getByLabel("API token")).toHaveAccessibleDescription(/The server did not accept this token\./);
+    await expect(page.getByRole("heading", SIGN_IN)).toBeVisible();
+    expect(await page.evaluate(() => JSON.stringify(sessionStorage))).not.toContain("wrong-token");
+  });
+
+  test("a reload keeps the session, at the page it was opened on", async ({ page }) => {
+    const base = await start({ kind: "token", token: TOKEN });
+    await page.goto(`${base}/studio/databases/default`);
+    await signIn(page, TOKEN);
+    await expectStudioLoaded(page);
+    await expect(page.getByRole("heading", { name: /default/, level: 1 })).toBeVisible();
+    await page.reload();
+    await expectStudioLoaded(page);
+    await expect(page.getByRole("heading", { name: /default/, level: 1 })).toBeVisible();
+    await expect(page.getByRole("heading", SIGN_IN)).toHaveCount(0);
+  });
+
+  test("sign out asks for the token again", async ({ page }) => {
+    const base = await start({ kind: "token", token: TOKEN });
+    await page.goto(`${base}/studio/`);
+    await signIn(page, TOKEN);
+    await expectStudioLoaded(page);
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(page.getByRole("heading", SIGN_IN)).toBeVisible();
+    expect(await page.evaluate(() => JSON.stringify(sessionStorage))).not.toContain(TOKEN);
+    await page.reload();
+    await expect(page.getByRole("heading", SIGN_IN)).toBeVisible();
   });
 });
+
+/** Answers the page's requests to `url` (only those with `method`, when given) with a refusal of `status`. */
+function refuse(page: Page, url: string, status: 401 | 403, method?: string) {
+  return page.route(url, (route) =>
+    method && route.request().method() !== method
+      ? route.fallback()
+      : route.fulfill({
+          status,
+          contentType: "application/json",
+          body: JSON.stringify({ error: status === 401 ? "unauthorized" : "forbidden", detail: null }),
+        }),
+  );
+}
 
 test.describe("a refused request is said, never shown as empty", () => {
   for (const [status, text] of [
@@ -206,13 +316,7 @@ test.describe("a refused request is said, never shown as empty", () => {
   ] as const) {
     test(`a ${status} on the database list`, async ({ page }) => {
       const base = await start({ kind: "none" });
-      await page.route("**/db", (route) =>
-        route.fulfill({
-          status,
-          contentType: "application/json",
-          body: JSON.stringify({ error: status === 401 ? "unauthorized" : "forbidden", detail: null }),
-        }),
-      );
+      await refuse(page, "**/db", status);
 
       // The workbench sidebar.
       await page.goto(`${base}/studio/`);
@@ -226,6 +330,60 @@ test.describe("a refused request is said, never shown as empty", () => {
       // The stats keep the public server facts but show no database totals.
       await expect(page.getByText("Uptime", { exact: true })).toBeVisible();
       await expect(page.getByText("Nodes", { exact: true })).toHaveCount(0);
+      // New database is refused too, and keeps its reason within reach of the keyboard.
+      const create = page.getByRole("button", { name: "New database" });
+      await expect(create).toBeDisabled();
+      await create.focus();
+      await expect(create).toBeFocused();
+      await expect(create).toHaveAccessibleDescription(
+        "The server refused the database list, so a new database can't be made from here.",
+      );
+    });
+
+    test(`a ${status} on the schema`, async ({ page }) => {
+      const base = await start({ kind: "none" });
+      await refuse(page, "**/db/default/schema", status);
+      await page.goto(`${base}/studio/`);
+      await expect(page.getByRole("status").filter({ hasText: text })).toBeVisible();
+      await expect(page.getByText("No labels yet.")).toHaveCount(0);
+    });
+
+    test(`a ${status} on a query`, async ({ page }) => {
+      const base = await start({ kind: "none" });
+      await refuse(page, "**/query", status, "POST");
+      await page.goto(`${base}/studio/`);
+      const editor = page.getByRole("textbox", { name: "Query editor" });
+      await editor.click();
+      await page.keyboard.press("ControlOrMeta+a");
+      await page.keyboard.press("Delete");
+      await editor.pressSequentially("RETURN 1 AS one");
+      await page.getByRole("button", { name: "Run", exact: true }).click();
+      await expect(page.getByRole("status").filter({ hasText: text }).first()).toBeVisible();
+      await expect(page.getByRole("table", { name: "Results" })).toHaveCount(0);
+      // The status bar says it too, in short.
+      await expect(page.getByText(text.split(".")[0], { exact: true })).toBeVisible();
+    });
+
+    test(`a ${status} on a database's counts`, async ({ page }) => {
+      const base = await start({ kind: "none" });
+      await refuse(page, "**/db/default/stats", status);
+      await page.goto(`${base}/studio/databases/default`);
+      await expect(page.getByRole("status").filter({ hasText: text })).toBeVisible();
+      await expect(page.getByText("Nodes", { exact: true })).toHaveCount(0);
+    });
+
+    test(`a ${status} on the API tokens`, async ({ page }) => {
+      const base = await start({ kind: "none" });
+      // The Studio asks for the list only where /health says the server keeps tokens
+      await page.route("**/health", async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({ response, json: { ...(await response.json()), auth: { credentials: true, token_store: true } } });
+      });
+      await refuse(page, "**/admin/tokens", status);
+      await page.goto(`${base}/studio/tokens`);
+      await expect(page.getByRole("status").filter({ hasText: text })).toBeVisible();
+      await expect(page.getByText("No tokens yet.", { exact: false })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "New token" })).toBeDisabled();
     });
   }
 });

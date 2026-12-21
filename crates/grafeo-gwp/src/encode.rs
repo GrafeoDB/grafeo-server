@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use gwp::types::Value as GwpValue;
 
+use grafeo_service::tagged::{point_tag, tagged_value};
+
 /// Converts a grafeo-engine `Value` to a GWP `Value`.
 pub fn grafeo_to_gwp(value: &grafeo_common::Value) -> GwpValue {
     use grafeo_common::Value;
@@ -13,7 +15,23 @@ pub fn grafeo_to_gwp(value: &grafeo_common::Value) -> GwpValue {
         Value::Float64(f) => GwpValue::Float(*f),
         Value::String(s) => GwpValue::String(s.to_string()),
         Value::Bytes(b) => GwpValue::Bytes(b.to_vec()),
-        Value::Timestamp(t) => GwpValue::String(format!("{t:?}")),
+        // A TIMESTAMP is grafeo's LOCAL DATETIME: the date and time of day in UTC.
+        Value::Timestamp(t) => {
+            let (date, time) = (t.to_date(), t.to_time());
+            GwpValue::LocalDateTime(gwp::types::LocalDateTime {
+                date: gwp::types::Date {
+                    year: date.year(),
+                    month: date.month(),
+                    day: date.day(),
+                },
+                time: gwp::types::LocalTime {
+                    hour: time.hour(),
+                    minute: time.minute(),
+                    second: time.second(),
+                    nanosecond: time.nanosecond(),
+                },
+            })
+        }
         Value::Date(d) => GwpValue::Date(gwp::types::Date {
             year: d.year(),
             month: d.month(),
@@ -130,6 +148,9 @@ pub fn grafeo_to_gwp(value: &grafeo_common::Value) -> GwpValue {
         // GWP has no RDF term: a literal of a known XSD type as that value,
         // any other term as its text.
         Value::RdfTerm(term) => grafeo_to_gwp(&term.export_value()),
+        // GWP has no point type: the tagged record grafeo's bindings use in
+        // JSON, `{"$point": {"crs": ..., "longitude": ..., "latitude": ...}}`.
+        Value::Point(point) => grafeo_to_gwp(&point_tag(point)),
         _ => GwpValue::Null,
     }
 }
@@ -200,7 +221,8 @@ fn gwp_to_grafeo(value: &GwpValue) -> Option<grafeo_common::Value> {
                     gwp_to_grafeo(&f.value).map(|gv| (grafeo_common::PropertyKey::new(&f.name), gv))
                 })
                 .collect();
-            Some(Value::Map(std::sync::Arc::new(map)))
+            // A tagged record (`$point`, see `tagged_value`) is the value it stands for.
+            Some(tagged_value(&map).unwrap_or_else(|| Value::Map(std::sync::Arc::new(map))))
         }
         GwpValue::Date(d) => {
             grafeo_common::types::Date::from_ymd(d.year, d.month, d.day).map(Value::Date)
@@ -230,7 +252,18 @@ fn gwp_to_grafeo(value: &GwpValue) -> Option<grafeo_common::Value> {
                 .ok()
                 .map(Value::Decimal)
         }
-        // Graph types and datetime not yet supported as engine parameters
+        GwpValue::LocalDateTime(dt) => Some(Value::Timestamp(
+            grafeo_common::types::Timestamp::from_date_time(
+                grafeo_common::types::Date::from_ymd(dt.date.year, dt.date.month, dt.date.day)?,
+                grafeo_common::types::Time::from_hms_nano(
+                    dt.time.hour,
+                    dt.time.minute,
+                    dt.time.second,
+                    dt.time.nanosecond,
+                )?,
+            ),
+        )),
+        // Graph types and zoned datetimes not yet supported as engine parameters
         _ => None,
     }
 }
@@ -511,6 +544,73 @@ mod tests {
         } else {
             panic!("expected List for nodes");
         }
+    }
+
+    #[test]
+    fn timestamps_round_trip_as_local_datetimes() {
+        let micros = 1_705_314_600_123_456;
+        let ts = Value::Timestamp(grafeo_common::types::Timestamp::from_micros(micros));
+        let gwp = grafeo_to_gwp(&ts);
+        let GwpValue::LocalDateTime(dt) = &gwp else {
+            panic!("expected GwpValue::LocalDateTime, got {gwp:?}");
+        };
+        assert_eq!((dt.date.year, dt.date.month, dt.date.day), (2024, 1, 15));
+        assert_eq!(
+            (
+                dt.time.hour,
+                dt.time.minute,
+                dt.time.second,
+                dt.time.nanosecond
+            ),
+            (10, 30, 0, 123_456_000)
+        );
+        assert_eq!(gwp_to_grafeo(&gwp), Some(ts));
+        let before_epoch = Value::Timestamp(grafeo_common::types::Timestamp::from_micros(-1));
+        assert_eq!(
+            gwp_to_grafeo(&grafeo_to_gwp(&before_epoch)),
+            Some(before_epoch)
+        );
+    }
+
+    #[test]
+    fn points_round_trip_as_tagged_records() {
+        use grafeo_common::types::{Crs, Point};
+        let field = |name: &str, value: GwpValue| gwp::types::Field {
+            name: name.to_string(),
+            value,
+        };
+        let wgs84 = Value::Point(Point::new(Crs::Wgs84, 4.9041, 52.3676, None).unwrap());
+        let gwp = grafeo_to_gwp(&wgs84);
+        let expected = GwpValue::Record(gwp::types::Record {
+            fields: vec![field(
+                "$point",
+                GwpValue::Record(gwp::types::Record {
+                    fields: vec![
+                        field("crs", GwpValue::String("wgs-84".to_string())),
+                        field("latitude", GwpValue::Float(52.3676)),
+                        field("longitude", GwpValue::Float(4.9041)),
+                    ],
+                }),
+            )],
+        });
+        assert_eq!(gwp, expected);
+        assert_eq!(gwp_to_grafeo(&gwp), Some(wgs84));
+        for point in [
+            Point::new(Crs::Wgs84_3d, 6.8652, 45.8326, Some(4805.59)).unwrap(),
+            Point::new(Crs::Cartesian, 3.0, -0.5, None).unwrap(),
+            Point::new(Crs::Cartesian3d, 0.1, 0.2, Some(0.3)).unwrap(),
+        ] {
+            let value = Value::Point(point);
+            assert_eq!(gwp_to_grafeo(&grafeo_to_gwp(&value)), Some(value));
+        }
+        // A record of coordinates without the tag stays a map.
+        let plain = GwpValue::Record(gwp::types::Record {
+            fields: vec![
+                field("x", GwpValue::Float(1.0)),
+                field("y", GwpValue::Float(2.0)),
+            ],
+        });
+        assert!(matches!(gwp_to_grafeo(&plain), Some(Value::Map(_))));
     }
 
     #[test]

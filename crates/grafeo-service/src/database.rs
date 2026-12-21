@@ -194,8 +194,10 @@ fn rollback_create(dir: &Path, created_dir: bool) {
 /// never adopt or overwrite: `data.grafeo` and its WAL, the legacy
 /// `grafeo.db` and its WAL that startup migrates, the pre-restore copy
 /// of an interrupted epoch restore with its WAL, and the 0.5.x files engine
-/// 0.6 keeps when it migrates a database (`data.grafeo.pre-0.6` and its WAL),
-/// which may be the only copy of that database. An entry of any kind counts,
+/// 0.6 keeps when it migrates a database (`data.grafeo.pre-0.6` and its WAL)
+/// and the 0.6.3 file engine 0.6.4 keeps at its first checkpoint
+/// (`data.grafeo.pre-0.6.4` and its WAL), each of which may be the only copy
+/// of that database an older server opens. An entry of any kind counts,
 /// a dangling symbolic link included (the engine would create the file it
 /// points to), and so does an entry that cannot be checked for any reason
 /// but its absence.
@@ -209,6 +211,8 @@ fn database_files_present(dir: &Path) -> Vec<PathBuf> {
         "data.grafeo.pre-restore.wal",
         "data.grafeo.pre-0.6",
         "data.grafeo.pre-0.6.wal",
+        "data.grafeo.pre-0.6.4",
+        "data.grafeo.pre-0.6.4.wal",
     ]
     .iter()
     .map(|file| dir.join(file))
@@ -478,28 +482,77 @@ impl DatabaseManager {
     /// [`ServiceError::Unavailable`] for a read-only data directory without a
     /// default database.
     pub fn try_new(data_dir: Option<&str>, read_only: bool) -> Result<Self, ServiceError> {
-        let mgr = Self {
+        Self::empty(data_dir, read_only).open_all()
+    }
+
+    /// As [`try_new`](Self::try_new), for a replication primary: every
+    /// database it opens or creates captures changes for replicas
+    /// (`Config::with_cdc`) for as long as it is open; nothing is stored, so
+    /// a server started again as a non-primary captures nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_new`](Self::try_new).
+    #[cfg(feature = "cdc")]
+    pub fn try_new_with_cdc(data_dir: Option<&str>, read_only: bool) -> Result<Self, ServiceError> {
+        Self {
+            cdc_enabled: true,
+            ..Self::empty(data_dir, read_only)
+        }
+        .open_all()
+    }
+
+    /// A manager that holds no database yet.
+    fn empty(data_dir: Option<&str>, read_only: bool) -> Self {
+        Self {
             databases: DashMap::new(),
             creating: DashSet::new(),
             data_dir: data_dir.map(PathBuf::from),
             read_only,
             #[cfg(feature = "cdc")]
             cdc_enabled: false,
-        };
+        }
+    }
 
+    /// `config` with change capture on when this manager is a replication
+    /// primary's.
+    fn capture(&self, config: Config) -> Config {
+        #[cfg(feature = "cdc")]
+        if self.cdc_enabled {
+            return config.with_cdc();
+        }
+        config
+    }
+
+    /// Opens the databases of the data directory, and the default database.
+    fn open_all(self) -> Result<Self, ServiceError> {
+        let mgr = self;
         if let Some(ref dir) = mgr.data_dir {
-            std::fs::create_dir_all(dir).expect("failed to create data directory");
+            std::fs::create_dir_all(dir).map_err(|e| {
+                ServiceError::Unavailable(format!(
+                    "cannot create the data directory {}: {e}",
+                    dir.display()
+                ))
+            })?;
 
             // Migration: old flat layout had `{data_dir}/grafeo.db` directly.
             // Skip in read-only mode: can't rename on read-only mounts.
             let old_flat = dir.join("grafeo.db");
             if !mgr.read_only && old_flat.exists() {
                 let new_dir = dir.join("default");
-                std::fs::create_dir_all(&new_dir).expect("failed to create default db directory");
+                std::fs::create_dir_all(&new_dir).map_err(|e| {
+                    ServiceError::Unavailable(format!("cannot create {}: {e}", new_dir.display()))
+                })?;
                 let new_path = new_dir.join("data.grafeo");
                 if !new_path.exists() {
                     tracing::info!("Migrating old flat layout to default/data.grafeo");
-                    std::fs::rename(&old_flat, &new_path).expect("failed to migrate database file");
+                    std::fs::rename(&old_flat, &new_path).map_err(|e| {
+                        ServiceError::Unavailable(format!(
+                            "cannot move {} to {}: {e}",
+                            old_flat.display(),
+                            new_path.display()
+                        ))
+                    })?;
                     let old_wal = dir.join("grafeo.db.wal");
                     if old_wal.exists() {
                         let new_wal = new_dir.join("data.grafeo.wal");
@@ -573,7 +626,10 @@ impl DatabaseManager {
                                 Ok(db) => {
                                     let metadata =
                                         stored_metadata.unwrap_or_else(|| DatabaseMetadata {
-                                            database_type: format!("{}", db.graph_model()),
+                                            database_type: db
+                                                .graph_model()
+                                                .to_string()
+                                                .to_lowercase(),
                                             storage_mode: "persistent".to_string(),
                                             backward_edges: true,
                                             threads: std::thread::available_parallelism()
@@ -612,17 +668,28 @@ impl DatabaseManager {
                     .iter()
                     .map(|path| path.display().to_string())
                     .collect();
-                assert!(
-                    leftovers.is_empty(),
-                    "refusing to create an empty default database: found {} from an earlier one that did not open. Check the server log for the reason (an interrupted epoch restore, options.json, a lock), fix or move these files, then start again",
-                    leftovers.join(", ")
-                );
-                std::fs::create_dir_all(&default_dir)
-                    .expect("failed to create default db directory");
+                if !leftovers.is_empty() {
+                    return Err(ServiceError::Unavailable(format!(
+                        "refusing to create an empty default database: found {} from an earlier one that did not open. Check the server log for the reason (an interrupted epoch restore, options.json, a lock, a file written by a newer version), fix or move these files, then start again",
+                        leftovers.join(", ")
+                    )));
+                }
+                std::fs::create_dir_all(&default_dir).map_err(|e| {
+                    ServiceError::Unavailable(format!(
+                        "cannot create {}: {e}",
+                        default_dir.display()
+                    ))
+                })?;
                 let db_path = default_dir.join("data.grafeo");
                 tracing::info!("Creating default persistent database");
-                let db =
-                    GrafeoDB::open(db_path.to_str().unwrap()).expect("failed to create default db");
+                let db = GrafeoDB::with_config(mgr.capture(Config::persistent(&db_path))).map_err(
+                    |e| {
+                        ServiceError::Unavailable(format!(
+                            "cannot create the default database {}: {e}",
+                            db_path.display()
+                        ))
+                    },
+                )?;
                 mgr.databases.insert(
                     "default".to_string(),
                     Arc::new(DatabaseEntry::new(
@@ -640,25 +707,19 @@ impl DatabaseManager {
             mgr.databases.insert(
                 "default".to_string(),
                 Arc::new(DatabaseEntry::new(
-                    Arc::new(GrafeoDB::new_in_memory()),
+                    Arc::new(
+                        GrafeoDB::with_config(mgr.capture(Config::in_memory())).map_err(|e| {
+                            ServiceError::Unavailable(format!(
+                                "cannot create the default database: {e}"
+                            ))
+                        })?,
+                    ),
                     DatabaseMetadata::default(),
                 )),
             );
         }
 
         Ok(mgr)
-    }
-
-    /// Enables or disables CDC on all current databases and future ones.
-    ///
-    /// Called by `ServiceState` when the server is configured as a replication
-    /// primary, so that all mutations generate CDC events for replicas to consume.
-    #[cfg(feature = "cdc")]
-    pub fn set_cdc_enabled(&mut self, enabled: bool) {
-        self.cdc_enabled = enabled;
-        for entry in &self.databases {
-            entry.value().db().set_cdc_enabled(enabled);
-        }
     }
 
     /// Returns a clone of the `Arc<DatabaseEntry>` for the given database name.
@@ -707,13 +768,7 @@ impl DatabaseManager {
         let (config, metadata) = self.stored_config(db_file)?;
         // A reopened database keeps change capture on a replication primary,
         // as `create` does for a new one.
-        #[cfg(feature = "cdc")]
-        let config = if self.cdc_enabled {
-            config.with_cdc()
-        } else {
-            config
-        };
-        Ok((config, metadata))
+        Ok((self.capture(config), metadata))
     }
 
     /// [`Self::reopen_config`] without the server-wide settings.
@@ -913,10 +968,11 @@ impl DatabaseManager {
                 Some(dir.join(name.as_str()))
             }
         };
-        let base = match &db_dir {
+        // A replication primary's new database captures changes from its first commit.
+        let base = self.capture(match &db_dir {
             Some(dir) => Config::persistent(dir.join("data.grafeo")),
             None => Config::in_memory(),
-        };
+        });
         validate_spillable_sections(&resolved)?;
         let config = configure(base, req.database_type, &resolved)?;
         if req.options.threads.is_some() {
@@ -1014,13 +1070,6 @@ impl DatabaseManager {
                 }
                 return Err(e);
             }
-        }
-
-        // If CDC is enabled (replication primary), activate it on this database
-        // so mutations produce change events for replicas.
-        #[cfg(feature = "cdc")]
-        if self.cdc_enabled {
-            db.set_cdc_enabled(true);
         }
 
         let metadata = metadata_for(req.database_type, req.storage_mode, &resolved);
@@ -2058,6 +2107,22 @@ mod tests {
     }
 
     #[test]
+    fn create_refuses_the_copy_an_older_server_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("kept");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::write(db_dir.join("data.grafeo.pre-0.6.4"), b"0.6.3 file").unwrap();
+        let before = dir_listing(&db_dir);
+
+        let mgr = DatabaseManager::new(Some(dir.path().to_str().unwrap()), false);
+        let err = mgr
+            .create(&persistent_request("kept", DatabaseOptions::default()))
+            .unwrap_err();
+        assert!(matches!(err, ServiceError::Conflict(_)), "got: {err}");
+        assert_eq!(dir_listing(&db_dir), before);
+    }
+
+    #[test]
     fn create_refuses_a_legacy_wal_sidecar() {
         let dir = tempfile::tempdir().unwrap();
         let db_dir = dir.path().join("legacy");
@@ -2322,11 +2387,85 @@ mod tests {
     #[test]
     fn reopen_config_keeps_cdc_on_a_primary() {
         let dir = tempfile::tempdir().unwrap();
-        let mut mgr = DatabaseManager::new(Some(dir.path().to_str().unwrap()), false);
+        let path = dir.path().to_str().unwrap();
         let db_file = dir.path().join("default").join("data.grafeo");
+        let mgr = DatabaseManager::new(Some(path), false);
         assert!(!mgr.reopen_config(&db_file).unwrap().0.cdc_enabled());
-        mgr.set_cdc_enabled(true);
+        drop(mgr);
+        let mgr = DatabaseManager::try_new_with_cdc(Some(path), false).unwrap();
         assert!(mgr.reopen_config(&db_file).unwrap().0.cdc_enabled());
+    }
+
+    /// A replication primary's databases capture changes: the default, one
+    /// opened from the data directory and one created; a non-primary's don't.
+    #[cfg(feature = "cdc")]
+    #[test]
+    fn a_primary_captures_on_every_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let request = |name: &str, storage_mode| CreateDatabaseRequest {
+            name: name.to_string(),
+            database_type: DatabaseType::Lpg,
+            storage_mode,
+            options: DatabaseOptions::default(),
+            schema_file: None,
+            schema_filename: None,
+        };
+        let capturing = |mgr: &DatabaseManager| {
+            let mut names: Vec<(String, bool)> = mgr
+                .databases
+                .iter()
+                .map(|entry| (entry.key().clone(), entry.value().db().is_cdc_enabled()))
+                .collect();
+            names.sort();
+            names
+        };
+
+        let plain = DatabaseManager::new(Some(path), false);
+        plain
+            .create(&request("opened", StorageMode::Persistent))
+            .unwrap();
+        plain
+            .create(&request("fresh", StorageMode::InMemory))
+            .unwrap();
+        assert_eq!(
+            capturing(&plain),
+            [
+                ("default".to_string(), false),
+                ("fresh".to_string(), false),
+                ("opened".to_string(), false),
+            ]
+        );
+        drop(plain);
+
+        let primary = DatabaseManager::try_new_with_cdc(Some(path), false).unwrap();
+        primary
+            .create(&request("created", StorageMode::Persistent))
+            .unwrap();
+        primary
+            .create(&request("fresh", StorageMode::InMemory))
+            .unwrap();
+        assert_eq!(
+            capturing(&primary),
+            [
+                ("created".to_string(), true),
+                ("default".to_string(), true),
+                ("fresh".to_string(), true),
+                ("opened".to_string(), true),
+            ]
+        );
+        drop(primary);
+
+        // Nothing is stored: started again as a non-primary, none captures.
+        let plain = DatabaseManager::new(Some(path), false);
+        assert!(
+            capturing(&plain).iter().all(|(_, on)| !on),
+            "{:?}",
+            capturing(&plain)
+        );
+
+        let in_memory = DatabaseManager::try_new_with_cdc(None, false).unwrap();
+        assert_eq!(capturing(&in_memory), [("default".to_string(), true)]);
     }
 
     #[cfg(all(feature = "wal", feature = "vector-index"))]

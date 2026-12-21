@@ -98,7 +98,11 @@ impl IntoResponse for ApiError {
             ServiceError::Conflict(msg) | ServiceError::TransactionConflict(msg) => {
                 (StatusCode::CONFLICT, "conflict", Some(msg.clone()))
             }
-            ServiceError::Timeout => (StatusCode::REQUEST_TIMEOUT, "timeout", None),
+            ServiceError::TransactionRolledBack => {
+                (StatusCode::CONFLICT, "conflict", Some(self.0.to_string()))
+            }
+            // 504, not 408: a browser resends a request that gets a 408, which runs the query again.
+            ServiceError::Timeout => (StatusCode::GATEWAY_TIMEOUT, "timeout", None),
             ServiceError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized", None),
             ServiceError::TooManyRequests => {
                 (StatusCode::TOO_MANY_REQUESTS, "too_many_requests", None)
@@ -178,9 +182,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_maps_to_408() {
+    async fn timeout_maps_to_504() {
         let (status, body) = parse_response(ApiError::timeout()).await;
-        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(body["error"], "timeout");
         assert!(body["detail"].is_null());
     }
@@ -245,7 +249,7 @@ mod tests {
         use grafeo_service::error::ServiceError;
         let api_err = ApiError::from(ServiceError::Timeout);
         let (status, _) = parse_response(api_err).await;
-        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
     }
 
     #[test]

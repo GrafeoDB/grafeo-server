@@ -385,9 +385,7 @@ mod tests {
     use super::*;
 
     fn cdc_manager() -> DatabaseManager {
-        let mut mgr = DatabaseManager::new(None, false);
-        mgr.set_cdc_enabled(true);
-        mgr
+        DatabaseManager::try_new_with_cdc(None, false).unwrap()
     }
 
     /// Creates `n` nodes labelled `label` in one batch: one transaction,
@@ -505,19 +503,13 @@ mod tests {
         assert_eq!(events[0].entity_type, "triple");
     }
 
-    /// An in-memory service whose `default` database records CDC.
+    /// An in-memory service whose databases record CDC from their open on.
     fn cdc_state() -> ServiceState {
-        let state = ServiceState::new_in_memory(300);
-        state
-            .databases()
-            .get("default")
-            .unwrap()
-            .db()
-            .set_cdc_enabled(true);
-        state
+        ServiceState::new_in_memory_with_cdc(300)
     }
 
-    /// Creates the in-memory database `name` with CDC on.
+    /// Creates the in-memory database `name` in a [`cdc_state`], so with CDC
+    /// on.
     fn create_cdc_database(state: &ServiceState, name: &str) {
         state
             .databases()
@@ -530,12 +522,6 @@ mod tests {
                 schema_filename: None,
             })
             .unwrap();
-        state
-            .databases()
-            .get(name)
-            .unwrap()
-            .db()
-            .set_cdc_enabled(true);
     }
 
     async fn recv(
@@ -616,9 +602,7 @@ mod tests {
 
     /// A fresh in-memory database with CDC on: epoch 0, another history.
     fn fresh_cdc_db() -> Arc<GrafeoDB> {
-        let db = GrafeoDB::new_in_memory();
-        db.set_cdc_enabled(true);
-        Arc::new(db)
+        Arc::new(GrafeoDB::with_config(grafeo_engine::Config::in_memory().with_cdc()).unwrap())
     }
 
     #[tokio::test]
@@ -776,16 +760,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn turning_cdc_off_closes_the_subscribers() {
-        let state = cdc_state();
+    async fn a_database_without_cdc_closes_the_subscribers() {
+        let state = ServiceState::new_in_memory(300);
         let hub = ChangeHub::new();
         let mut rx = hub.subscribe("default", 0, state.clone());
-        state
-            .databases()
-            .get("default")
-            .unwrap()
-            .db()
-            .set_cdc_enabled(false);
         assert!(matches!(recv(&mut rx).await, Err(RecvError::Closed)));
     }
 

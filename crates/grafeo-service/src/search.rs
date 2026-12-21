@@ -37,7 +37,7 @@ impl SearchService {
         })
         .await
         .map_err(|e| ServiceError::Internal(e.to_string()))?
-        .map_err(|e| ServiceError::BadRequest(e.to_string()))?;
+        .map_err(ServiceError::from_engine)?;
 
         Ok(results
             .into_iter()
@@ -77,7 +77,7 @@ impl SearchService {
         })
         .await
         .map_err(|e| ServiceError::Internal(e.to_string()))?
-        .map_err(|e| ServiceError::BadRequest(e.to_string()))?;
+        .map_err(ServiceError::from_engine)?;
 
         Ok(results
             .into_iter()
@@ -129,7 +129,7 @@ impl SearchService {
         })
         .await
         .map_err(|e| ServiceError::Internal(e.to_string()))?
-        .map_err(|e| ServiceError::BadRequest(e.to_string()))?;
+        .map_err(ServiceError::from_engine)?;
 
         Ok(results
             .into_iter()
@@ -527,17 +527,10 @@ mod hybrid_ef_tests {
             .db();
         for seed in SEEDS {
             let query = query_vector(seed);
+            let options =
+                grafeo_engine::database::HybridSearchOptions::new().with_query_vector(&query);
             let expected: Vec<(u64, f64)> = db
-                .hybrid_search(
-                    "Doc",
-                    "content",
-                    "emb",
-                    "harbour",
-                    Some(&query),
-                    K as usize,
-                    None,
-                    None,
-                )
+                .hybrid_search_with("Doc", "content", "emb", "harbour", K as usize, &options)
                 .unwrap()
                 .into_iter()
                 .map(|(id, score)| (id.as_u64(), score))

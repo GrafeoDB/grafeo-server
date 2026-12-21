@@ -22,10 +22,19 @@ use grafeo_service::auth::TokenInfo;
 use crate::error::ApiError;
 use crate::state::AppState;
 
-/// Paths exempt from authentication: CORS preflights, the `/health` probe,
-/// and `/metrics` when the server runs with `--public-metrics`.
+/// Paths exempt from authentication: CORS preflights, the `/health` and
+/// `/ready` probes (a Kubernetes probe sends no token), the API docs (Swagger
+/// UI and the OpenAPI document, public descriptions whose Authorize button
+/// takes the credentials for the calls), and `/metrics` when the server runs
+/// with `--public-metrics`.
 fn is_exempt(path: &str, method: &Method, public_metrics: bool) -> bool {
-    *method == Method::OPTIONS || path == "/health" || (public_metrics && path == "/metrics")
+    *method == Method::OPTIONS
+        || path == "/health"
+        || path == "/ready"
+        || path == "/api/openapi.json"
+        || path == "/api/docs"
+        || path.starts_with("/api/docs/")
+        || (public_metrics && path == "/metrics")
 }
 
 /// The header the Studio sends on its API calls (`X-Grafeo-Studio: 1`).

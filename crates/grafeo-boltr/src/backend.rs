@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use grafeo_service::ServiceState;
 use grafeo_service::error::ServiceError;
-use grafeo_service::query::QueryService;
+use grafeo_service::query::{QueryService, run_with_timeout, time_left};
 
 use crate::encode::{convert_params, grafeo_to_bolt};
 
@@ -41,12 +41,6 @@ struct GrafeoSession {
 }
 
 impl GrafeoSession {
-    /// The engine session, or the error for a connection that has not
-    /// authenticated.
-    fn engine(&self) -> Result<&grafeo_engine::Session, BoltError> {
-        self.engine_session.as_ref().ok_or_else(unauthenticated)
-    }
-
     /// The engine session, mutably, or the error for a connection that has
     /// not authenticated.
     fn engine_mut(&mut self) -> Result<&mut grafeo_engine::Session, BoltError> {
@@ -123,7 +117,8 @@ impl GrafeoBackend {
         return false;
     }
 
-    /// Sets the address to advertise in ROUTE responses.
+    /// Sets the address to advertise in ROUTE responses. An unspecified
+    /// address (`0.0.0.0`, `::`) advertises the address each driver dialed.
     #[must_use]
     pub fn with_advertise_addr(mut self, addr: SocketAddr) -> Self {
         self.advertise_addr = Some(addr);
@@ -312,32 +307,28 @@ impl BoltBackend for GrafeoBackend {
         let policy = self.state.remote_policy();
         let session_arc = self.get_session(session)?;
 
-        // A session that has not authenticated stays without an engine
-        // session: RESET never grants what LOGON did not.
-        {
+        // Off the runtime: drivers RESET right after a timeout, while the
+        // statement may still hold the session until the engine stops it.
+        tokio::task::spawn_blocking(move || {
             let mut s = session_arc.lock();
-            if s.engine_session.is_none() {
-                "default".clone_into(&mut s.database);
-                return Ok(());
+            // A session that has not authenticated stays without an engine
+            // session: RESET never grants what LOGON did not.
+            if s.engine_session.is_some() {
+                // Preserve identity across reset.
+                #[cfg(feature = "auth")]
+                let identity = s.identity.clone();
+                #[cfg(not(feature = "auth"))]
+                let identity = None;
+                s.engine_session = Some(grafeo_service::remote::remote_session(
+                    &entry.db(),
+                    identity,
+                    policy,
+                ));
             }
-        }
-
-        // Preserve identity across reset.
-        #[cfg(feature = "auth")]
-        let identity = session_arc.lock().identity.clone();
-
-        #[cfg(not(feature = "auth"))]
-        let identity = None;
-        let engine_session = tokio::task::spawn_blocking(move || {
-            grafeo_service::remote::remote_session(&entry.db(), identity, policy)
+            "default".clone_into(&mut s.database);
         })
         .await
-        .map_err(BoltError::backend)?;
-
-        let mut s = session_arc.lock();
-        s.engine_session = Some(engine_session);
-        "default".clone_into(&mut s.database);
-        Ok(())
+        .map_err(BoltError::backend)
     }
 
     async fn execute(
@@ -353,33 +344,42 @@ impl BoltBackend for GrafeoBackend {
         let statement = query.to_owned();
         let audit_stmt = statement.clone();
         let audit_session = session_arc.clone();
-        let params = convert_params(parameters);
+        let params = convert_params(parameters)?;
 
-        // Grafeo extension: language selection via extra dict.
+        // Grafeo extension: language selection via extra dict. Neo4j drivers
+        // cannot set it, so Bolt runs Cypher unless the client names another.
         let language = extra
             .get("language")
             .and_then(|v| v.as_str())
-            .map(String::from);
+            .unwrap_or("cypher")
+            .to_owned();
 
-        let result = tokio::task::spawn_blocking(move || {
-            let session = session_arc.lock();
-            let engine = session.engine()?;
+        // `--query-timeout`, as on HTTP. The engine gets it too (None lifts its
+        // own default), so a timed-out statement stops rather than holding
+        // the session until it ends.
+        let timeout = self.state.effective_timeout(None);
+        let deadline = timeout.map(|t| std::time::Instant::now() + t);
+        let result = run_with_timeout(timeout, move || {
+            let mut session = session_arc.lock();
+            let engine = session
+                .engine_session
+                .as_mut()
+                .ok_or(ServiceError::Unauthorized)?;
+            engine.set_query_timeout(time_left(deadline)?);
             let params_opt = if params.is_empty() {
                 None
             } else {
                 Some(&params)
             };
-            QueryService::dispatch(engine, &statement, language.as_deref(), params_opt).map_err(
-                |e| {
-                    bolt_error(e, |message| BoltError::Query {
-                        code: "Neo.ClientError.Statement.SyntaxError".to_string(),
-                        message,
-                    })
-                },
-            )
+            QueryService::dispatch(engine, &statement, Some(&language), params_opt)
         })
         .await
-        .map_err(BoltError::backend)??;
+        .map_err(|e| {
+            bolt_error(e, |message| BoltError::Query {
+                code: boltr::status::SYNTAX_ERROR.to_string(),
+                message,
+            })
+        })?;
 
         if result.counters.contains_updates() {
             let s = audit_session.lock();
@@ -503,13 +503,22 @@ impl BoltBackend for GrafeoBackend {
 
     async fn route(
         &self,
-        _routing_context: &BoltDict,
+        routing_context: &BoltDict,
         _bookmarks: &[String],
         db: Option<&str>,
     ) -> Result<RoutingTable, BoltError> {
-        let addr = self
-            .advertise_addr
-            .map_or_else(|| "localhost:7687".to_string(), |a| a.to_string());
+        let addr = match self.advertise_addr {
+            Some(addr) if !addr.ip().is_unspecified() => addr.to_string(),
+            // Bound to every interface (0.0.0.0 in Docker): no driver can dial
+            // that, but the address it dialed (`routing.address`) reached us.
+            bound => routing_context
+                .get("address")
+                .and_then(|v| v.as_str())
+                .map_or_else(
+                    || format!("localhost:{}", bound.map_or(7687, |a| a.port())),
+                    str::to_owned,
+                ),
+        };
 
         let db_name = db.unwrap_or("default").to_string();
 
@@ -542,20 +551,21 @@ impl BoltBackend for GrafeoBackend {
 /// Maps a service error to the Bolt failure drivers act on: a conflict with a
 /// concurrent transaction is a transient error (Neo4j drivers retry managed
 /// transactions only on those), an unavailable database the transient
-/// `DatabaseUnavailable`, a permission error `Forbidden`; anything else gets
-/// `other`, with the message.
+/// `DatabaseUnavailable`, a timeout `TransactionTimedOut`, a permission error
+/// `Forbidden`; anything else gets `other`, with the message. boltr adds the
+/// GQLSTATUS of each code to the FAILURE for Bolt 5.7 drivers.
 fn bolt_error(error: ServiceError, other: impl FnOnce(String) -> BoltError) -> BoltError {
-    match error {
-        ServiceError::Forbidden(msg) => BoltError::Forbidden(msg),
-        ServiceError::TransactionConflict(message) => BoltError::Query {
-            code: "Neo.TransientError.Transaction.Outdated".to_string(),
-            message,
-        },
-        ServiceError::Unavailable(message) => BoltError::Query {
-            code: "Neo.TransientError.General.DatabaseUnavailable".to_string(),
-            message,
-        },
-        error => other(error.to_string()),
+    let code = match &error {
+        ServiceError::Unauthorized => return unauthenticated(),
+        ServiceError::Forbidden(_) => return BoltError::Forbidden(error.to_string()),
+        ServiceError::TransactionConflict(_) => boltr::status::TRANSACTION_OUTDATED,
+        ServiceError::Unavailable(_) => boltr::status::DATABASE_UNAVAILABLE,
+        ServiceError::Timeout => boltr::status::TRANSACTION_TIMED_OUT,
+        _ => return other(error.to_string()),
+    };
+    BoltError::Query {
+        code: code.to_string(),
+        message: error.to_string(),
     }
 }
 
@@ -594,6 +604,42 @@ mod tests {
 
     fn is_unauthenticated(error: &BoltError) -> bool {
         matches!(error, BoltError::Authentication(_))
+    }
+
+    /// A timeout and an unavailable database have their own codes, whether a
+    /// statement or a commit fails with them (each passes its own fallback).
+    #[test]
+    fn a_timeout_and_an_unavailable_database_have_their_own_codes() {
+        let cases = || {
+            [
+                (
+                    ServiceError::Timeout,
+                    "Neo.ClientError.Transaction.TransactionTimedOut",
+                ),
+                (
+                    ServiceError::Unavailable("database 'default' is closed".into()),
+                    "Neo.TransientError.General.DatabaseUnavailable",
+                ),
+            ]
+        };
+        let statement = |message| BoltError::Query {
+            code: boltr::status::SYNTAX_ERROR.to_string(),
+            message,
+        };
+        for (fallback, name) in [
+            (&statement as &dyn Fn(String) -> BoltError, "statement"),
+            (&BoltError::Transaction, "commit"),
+        ] {
+            for (error, expected) in cases() {
+                match bolt_error(error, fallback) {
+                    BoltError::Query { code, message } => {
+                        assert_eq!(code, expected, "{name}");
+                        assert!(!message.is_empty(), "{name}");
+                    }
+                    other => panic!("{name}: {other:?}"),
+                }
+            }
+        }
     }
 
     /// The second guard of the RESET bypass: whatever the protocol layer lets

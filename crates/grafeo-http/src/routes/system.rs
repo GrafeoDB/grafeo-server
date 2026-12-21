@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
 use crate::state::AppState;
-use crate::types::{HealthResponse, ResourceDefaults, SystemResources};
+use crate::types::{AuthStatus, HealthResponse, ResourceDefaults, SystemResources};
 
 /// Check server health.
 ///
@@ -20,15 +20,27 @@ use crate::types::{HealthResponse, ResourceDefaults, SystemResources};
 )]
 pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
     let dbs = state.databases();
+    #[cfg(feature = "auth")]
+    let (credentials, basic, token_store) = state.auth().map_or((false, false, false), |auth| {
+        (true, auth.basic_enabled(), auth.token_store().is_some())
+    });
+    #[cfg(not(feature = "auth"))]
+    let (credentials, basic, token_store) = (false, false, false);
     Json(HealthResponse {
         status: "ok".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         engine_version: env!("GRAFEO_ENGINE_VERSION").to_string(),
         persistent: dbs.data_dir().is_some(),
         read_only: dbs.is_read_only(),
+        backups: state.backup_dir().is_some(),
         uptime_seconds: state.uptime_secs(),
         active_sessions: state.sessions().active_count(),
         features: state.enabled_features().clone(),
+        auth: AuthStatus {
+            credentials,
+            basic,
+            token_store,
+        },
     })
 }
 
@@ -73,14 +85,14 @@ pub async fn readiness(State(state): State<AppState>) -> impl IntoResponse {
 pub async fn system_resources(State(state): State<AppState>) -> impl IntoResponse {
     use sysinfo::System;
 
-    let sys = System::new_all();
-    let total_memory_bytes = sys.total_memory();
+    // 0 where sysinfo cannot read the system (unsupported platform or an IO error).
+    let total_memory_bytes = System::new_all().map_or(0, |sys| sys.total_memory());
     let allocated_memory_bytes = state.databases().total_allocated_memory() as u64;
     let max_available = total_memory_bytes.saturating_mul(80) / 100;
     let available_memory_bytes = max_available.saturating_sub(allocated_memory_bytes);
 
     let available_disk_bytes = state.databases().data_dir().and_then(|dir| {
-        let disks = sysinfo::Disks::new_with_refreshed_list();
+        let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
         let dir_canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         disks
             .iter()
@@ -89,6 +101,8 @@ pub async fn system_resources(State(state): State<AppState>) -> impl IntoRespons
             .map(|d| d.available_space())
     });
 
+    // A server with a data directory makes a persistent database by default,
+    // with its write-ahead log on.
     let persistent_available = state.databases().data_dir().is_some();
 
     // Available types are determined by the server features passed through AppState.
@@ -119,8 +133,13 @@ pub async fn system_resources(State(state): State<AppState>) -> impl IntoRespons
         available_types,
         defaults: ResourceDefaults {
             memory_limit_bytes: 512 * 1024 * 1024,
-            storage_mode: "InMemory".to_string(),
-            wal_enabled: false,
+            storage_mode: if persistent_available {
+                "Persistent"
+            } else {
+                "InMemory"
+            }
+            .to_string(),
+            wal_enabled: persistent_available,
             wal_durability: "batch".to_string(),
             backward_edges: true,
             threads: num_cpus,

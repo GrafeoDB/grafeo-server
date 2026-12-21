@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Button, DataTable, Dialog, Page, type DataColumn } from "@grafeo-db/ui";
+import { Button, CheckboxGroup, DataTable, Dialog, Field, FieldSet, Page, Select, TextInput, type DataColumn } from "@grafeo-db/ui";
 import { api } from "../api/client";
 import type { TokenResponse } from "../types/api";
 import { useServer } from "../context/ServerContext";
@@ -7,10 +7,10 @@ import { formatDate } from "../shell/format";
 import { ActionError, Chip, errorMessage, useAsk } from "./common";
 
 const ROLES = [
-  { id: "read-only", gloss: "queries only" },
-  { id: "read-write", gloss: "queries and changes" },
-  { id: "admin", gloss: "everything" },
-] as const;
+  { value: "read-only", label: "read-only", detail: "queries only" },
+  { value: "read-write", label: "read-write", detail: "queries and changes" },
+  { value: "admin", label: "admin", detail: "everything" },
+];
 
 const message = errorMessage;
 
@@ -208,68 +208,32 @@ function OpenNewTokenDialog({ databases, onClose, onCreated }: NewTokenDialogPro
       open
       onClose={onClose}
       title="New token"
+      onSubmit={() => void submit()}
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
-          <Button variant="primary" disabled={!name.trim() || busy} onClick={() => void submit()}>
+          <Button type="submit" variant="primary" disabled={!name.trim() || busy}>
             {busy ? "Creating…" : "Create token"}
           </Button>
         </>
       }
     >
-      <form
-        className="st-fields"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void submit();
-        }}
-      >
-        <div className="gu-field">
-          <label htmlFor="st-token-name">Name</label>
-          <input
-            id="st-token-name"
-            className="gu-input"
-            placeholder="ci-pipeline"
-            value={name}
-            autoFocus
-            onChange={(e) => setName(e.target.value)}
-          />
-        </div>
-        <div className="gu-field">
-          <label htmlFor="st-token-role">Role</label>
-          <select id="st-token-role" className="gu-input" value={role} onChange={(e) => setRole(e.target.value)}>
-            {ROLES.map((r) => (
-              <option key={r.id} value={r.id}>
-                {r.id}: {r.gloss}
-              </option>
-            ))}
-          </select>
-        </div>
-        <fieldset className="gu-field st-group">
-          <legend className="st-field-label">Databases</legend>
-          <span className="st-hint">None ticked gives access to all of them.</span>
-          <div className="st-checks">
-            {databases.map((db) => (
-              <label className="st-check" key={db}>
-                <input
-                  type="checkbox"
-                  checked={picked.includes(db)}
-                  onChange={(e) =>
-                    setPicked((prev) => (e.target.checked ? [...prev, db] : prev.filter((p) => p !== db)))
-                  }
-                />
-                {db}
-              </label>
-            ))}
-          </div>
-        </fieldset>
+      <div className="gu-panel-form">
+        <Field label="Name">
+          <TextInput value={name} onChange={setName} placeholder="ci-pipeline" autoComplete="off" spellCheck={false} />
+        </Field>
+        <Field label="Role">
+          <Select options={ROLES} value={role} onChange={setRole} />
+        </Field>
+        <FieldSet legend="Databases" hint="None ticked gives access to all of them.">
+          <CheckboxGroup options={databases.map((db) => ({ value: db, label: db }))} value={picked} onChange={setPicked} />
+        </FieldSet>
         {error ? (
           <p className="st-error" role="alert">
             {error}
           </p>
         ) : null}
-        <button type="submit" hidden />
-      </form>
+      </div>
     </Dialog>
   );
 }

@@ -1,9 +1,12 @@
 import { useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
-import { Button, DataTable, Page, PageSection, StateNote, type DataColumn } from "@grafeo-db/ui";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import {
+  Button, Choice, DataTable, Field, FORBIDDEN_NOTE, NumberInput, Page, PageSection, StateNote, UNAUTHENTICATED_NOTE,
+  type DataColumn,
+} from "@grafeo-db/ui";
 import { api, GrafeoApiError } from "../api/client";
 import type { BackupEntry, SectionTierInfo } from "../types/api";
-import { useServer, type Loaded } from "../context/ServerContext";
+import { useServer } from "../context/ServerContext";
 import { useLoaded } from "../hooks/useLoaded";
 import { forgetLabelStyles } from "../labelStyles";
 import { bytesText, fmt, formatDate, modelName } from "../shell/format";
@@ -58,13 +61,20 @@ function DatabaseDetails({ name }: { name: string }) {
   const [info] = useLoaded(() => api.db.info(name), [name, tick]);
   const [stats] = useLoaded(() => api.db.stats(name), [name, tick]);
   const [wal] = useLoaded(() => api.admin.walStatus(name), [name, tick]);
+  // /health says whether the server keeps backups, so one without --backup-dir is not asked (and logs no 400); until
+  // it answers, the list waits
+  const keepsBackups = server.health ? server.health.backups !== false : undefined;
   const [backups, reloadBackups] = useLoaded(
     () =>
-      api.backup.list(name).catch((err: unknown) => {
-        if (notConfigured(err)) return null;
-        throw err;
-      }),
-    [name, tick],
+      keepsBackups === undefined
+        ? new Promise<never>(() => {})
+        : keepsBackups
+          ? api.backup.list(name).catch((err: unknown) => {
+              if (notConfigured(err)) return null;
+              throw err;
+            })
+          : Promise.resolve(null),
+    [name, tick, keepsBackups],
   );
   const persistent = summary?.persistent ?? (info.state === "ready" && info.data.persistent);
   const [tiers, reloadTiers] = useLoaded(
@@ -118,21 +128,14 @@ function DatabaseDetails({ name }: { name: string }) {
   const epochValid =
     epochText.trim() !== "" && Number.isInteger(epoch) && epoch >= 0 && epoch <= reach && epoch !== currentEpoch;
 
-  // What did not load is said, never shown as empty figures or a WAL that is off.
-  const why = (loaded: Loaded<unknown>) =>
-    loaded.state === "failed"
-      ? loaded.message
-      : loaded.state === "refused"
-        ? loaded.refused === "forbidden"
-          ? "no access"
-          : "not signed in"
-        : null;
+  // What did not load is said, never shown as empty figures or a WAL that is off: a failure as an alert, a refusal as
+  // a note (a refused overview says so itself, a refused write-ahead log only here).
   const loadFailures = [
     info.state === "failed" ? `the database (${info.message})` : null,
     stats.state === "failed" ? `its counts and sizes (${stats.message})` : null,
-    // A refused overview says so itself; a refused write-ahead log only here.
-    why(wal) ? `its write-ahead log (${why(wal)})` : null,
+    wal.state === "failed" ? `its write-ahead log (${wal.message})` : null,
   ].filter((f): f is string => f !== null);
+  const walRefused = wal.state === "refused" && !refused ? wal.refused : undefined;
 
   let meta: string | undefined;
   if (info.state === "ready") {
@@ -199,10 +202,15 @@ function DatabaseDetails({ name }: { name: string }) {
       label: "Actions",
       render: (b) => (
         <span className="st-row-actions">
+          {/* A link, as a download is; the click fetches the file with the API calls' headers */}
           <a
             className="gu-button gu-button-ghost gu-button-sm"
             href={api.backup.downloadUrl(name, b.filename)}
             download={b.filename}
+            onClick={(e) => {
+              e.preventDefault();
+              api.backup.download(name, b.filename).catch(failed);
+            }}
           >
             Download
           </a>
@@ -210,7 +218,7 @@ function DatabaseDetails({ name }: { name: string }) {
             variant="ghost"
             size="sm"
             disabled={b.kind !== "full"}
-            title={b.kind === "full" ? undefined : "An incremental backup restores through a point in time"}
+            disabledReason="An incremental backup restores through a point in time"
             onClick={() => {
               setRestoreError(null);
               setRestoring(b);
@@ -275,6 +283,11 @@ function DatabaseDetails({ name }: { name: string }) {
         </p>
       ) : null}
       <ActionError message={actionError} />
+      {walRefused ? (
+        <p className="st-hint" role="status">
+          The write-ahead log figures are not shown. {walRefused === "forbidden" ? FORBIDDEN_NOTE : UNAUTHENTICATED_NOTE}
+        </p>
+      ) : null}
       {loadFailures.length ? (
         <div className="st-field-row">
           <p className="st-error" role="alert">
@@ -370,27 +383,27 @@ function DatabaseDetails({ name }: { name: string }) {
           }
         >
           <div className="st-narrow">
-            <DataTable
-              label="Storage tiers"
-              columns={[
-                { key: "section", header: "Section", render: (t: SectionTierInfo) => <span className="gu-mono">{t.section}</span> },
-                {
-                  key: "tier",
-                  header: "Tier",
-                  render: (t: SectionTierInfo) => <Chip tone={TIER[t.tier]?.tone ?? "none"}>{TIER[t.tier]?.name ?? t.tier}</Chip>,
-                },
-              ]}
-              rows={tierRows}
-              rowKey={(t) => t.section}
-              refused={tiers.state === "refused" ? tiers.refused : undefined}
-              empty={
-                tiers.state === "loading"
-                  ? undefined
-                  : tiers.state === "failed"
-                    ? `The storage tiers did not load: ${tiers.message}`
-                    : "No sections loaded yet."
-              }
-            />
+            {tiers.state === "failed" ? (
+              <p className="st-error" role="alert">
+                The storage tiers did not load: {tiers.message}
+              </p>
+            ) : (
+              <DataTable
+                label="Storage tiers"
+                columns={[
+                  { key: "section", header: "Section", render: (t: SectionTierInfo) => <span className="gu-mono">{t.section}</span> },
+                  {
+                    key: "tier",
+                    header: "Tier",
+                    render: (t: SectionTierInfo) => <Chip tone={TIER[t.tier]?.tone ?? "none"}>{TIER[t.tier]?.name ?? t.tier}</Chip>,
+                  },
+                ]}
+                rows={tierRows}
+                rowKey={(t) => t.section}
+                refused={tiers.state === "refused" ? tiers.refused : undefined}
+                empty={tiers.state === "loading" ? undefined : "No sections loaded yet."}
+              />
+            )}
           </div>
         </PageSection>
       ) : null}
@@ -440,18 +453,27 @@ function DatabaseDetails({ name }: { name: string }) {
           title="Restore to a point in time"
           description={`Replays the backup chain up to an epoch. The current state of ${name} is replaced.`}
         >
-          <div className="gu-field">
-            <label htmlFor="st-epoch">Epoch</label>
-            <div className="st-field-row">
-              <input
-                id="st-epoch"
-                className="gu-input st-epoch"
-                type="number"
-                min={0}
-                max={reach}
-                value={epochText}
-                onChange={(e) => setEpochInput(e.target.value)}
-              />
+          <div className="gu-panel-form st-epoch-form">
+            <Field
+              label="Epoch"
+              hint={`Backups reach epoch ${fmt(reach)}${
+                currentEpoch === undefined
+                  ? "."
+                  : `; the database is at ${fmt(currentEpoch)}${currentEpoch > reach ? ". Later changes are in no backup yet." : "."}`
+              }`}
+            >
+              <NumberInput value={epochText} onChange={setEpochInput} min={0} max={reach} />
+            </Field>
+            <Choice
+              label="Backups"
+              value={fullBackups.find((b) => b.end_epoch === epoch && epochText.trim() !== "")?.filename ?? null}
+              options={fullBackups.map((b) => ({ id: b.filename, name: backupName(b), detail: `${b.kind} · e${fmt(b.end_epoch)}` }))}
+              onChange={(filename) => {
+                const picked = fullBackups.find((b) => b.filename === filename);
+                if (picked) setEpochInput(String(picked.end_epoch));
+              }}
+            />
+            <div className="gu-panel-actions">
               <Button
                 disabled={!epochValid || epochBusy}
                 onClick={() =>
@@ -483,31 +505,6 @@ function DatabaseDetails({ name }: { name: string }) {
               >
                 {epochBusy ? "Restoring…" : epochValid ? `Restore to epoch ${fmt(epoch)}` : "Restore to epoch"}
               </Button>
-            </div>
-            <span className="st-hint">
-              Backups reach epoch <span className="st-num">{fmt(reach)}</span>
-              {currentEpoch !== undefined ? (
-                <>
-                  ; the database is at <span className="st-num">{fmt(currentEpoch)}</span>
-                  {currentEpoch > reach ? ". Later changes are in no backup yet." : "."}
-                </>
-              ) : (
-                "."
-              )}
-            </span>
-            <div className="st-picks">
-              {fullBackups.map((b) => (
-                <button
-                  type="button"
-                  key={b.filename}
-                  className={b.end_epoch === epoch ? "st-pick st-pick-on" : "st-pick"}
-                  aria-pressed={b.end_epoch === epoch}
-                  onClick={() => setEpochInput(String(b.end_epoch))}
-                >
-                  <b>{backupName(b)}</b>
-                  {b.kind} · e{fmt(b.end_epoch)}
-                </button>
-              ))}
             </div>
           </div>
         </PageSection>
@@ -550,7 +547,7 @@ function DatabaseDetails({ name }: { name: string }) {
                     .delete(name)
                     .then(() => {
                       forgetLabelStyles(name);
-                      server.refreshDatabases();
+                      server.forgetDatabase(name);
                       navigate("/databases", { replace: true });
                     })
                     .catch(failed),
@@ -587,12 +584,11 @@ function DatabaseDetails({ name }: { name: string }) {
 }
 
 function DatabasesCrumb({ name }: { name: string }) {
-  const navigate = useNavigate();
   return (
     <>
-      <button type="button" className="st-link-button" onClick={() => navigate("/databases")}>
+      <Link className="st-link" to="/databases">
         Databases
-      </button>
+      </Link>
       <span>/</span>
       <span>{name}</span>
     </>

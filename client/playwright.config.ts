@@ -48,7 +48,16 @@ export default defineConfig({
   },
   projects: [
     { name: "chromium", use: { ...devices["Desktop Chrome"] } },
-    { name: "firefox", use: { ...devices["Desktop Firefox"] } },
+    {
+      name: "firefox",
+      use: {
+        ...devices["Desktop Firefox"],
+        // Headless Firefox finds no GL driver on a machine without a GPU, so on CI it runs headed in Xvfb, where
+        // Mesa's software GL gives it the WebGL 2 the graph view needs; the pref lets it past its blocklist there.
+        headless: !process.env.CI,
+        launchOptions: { firefoxUserPrefs: { "webgl.force-enabled": true } },
+      },
+    },
     { name: "webkit", use: { ...devices["Desktop Safari"] } },
   ],
 });

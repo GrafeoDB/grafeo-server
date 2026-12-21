@@ -14,6 +14,17 @@ export interface QueryResponse {
   rows_scanned?: number;
   /** What a write changed; only on statements that write. */
   counters?: Record<string, number>;
+  /** The warnings the statement raised, each once, ordered by code; empty when none. */
+  warnings: QueryWarning[];
+}
+
+/** A warning a statement raised: a GQLSTATUS of class 01, as the engine gives it. */
+export interface QueryWarning {
+  /** For example "01X01". */
+  code: string;
+  /** "deprecation" or "notice"; later engine releases may add kinds. */
+  kind: string;
+  message: string;
 }
 
 export interface TransactionResponse {
@@ -33,9 +44,22 @@ export interface HealthResponse {
   engine_version: string;
   persistent: boolean;
   read_only: boolean;
+  /** Whether the server keeps backups (`--backup-dir`). */
+  backups: boolean;
   uptime_seconds: number;
   active_sessions: number;
   features: EnabledFeatures;
+  auth: AuthStatus;
+}
+
+/** How the server checks logins. */
+export interface AuthStatus {
+  /** Whether the server checks credentials. */
+  credentials: boolean;
+  /** Whether a Basic login can succeed; with credentials but none, the Studio signs in with a token. */
+  basic: boolean;
+  /** Whether the server keeps API tokens (`/admin/tokens`). */
+  token_store: boolean;
 }
 
 export type DatabaseType =

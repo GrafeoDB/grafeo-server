@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Button, Dialog } from "@grafeo-db/ui";
+import { Button, Dialog, Field, Select, TextInput } from "@grafeo-db/ui";
 import { fmt } from "../shell/format";
 
 const LABEL = /^[A-Za-z0-9_-]{1,32}$/;
@@ -29,16 +29,19 @@ function OpenBackupDialog({
 }: BackupDialogProps) {
   const [label, setLabel] = useState("");
   const valid = label === "" || LABEL.test(label);
-  const submit = () => valid && !busy && onBackup(label === "" ? undefined : label);
+  const submit = () => {
+    if (valid && !busy) onBackup(label === "" ? undefined : label);
+  };
   return (
     <Dialog
       open
       onClose={onClose}
       title={`Back up ${database}`}
+      onSubmit={submit}
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
-          <Button variant="primary" disabled={!valid || busy} onClick={submit}>
+          <Button type="submit" variant="primary" disabled={!valid || busy}>
             {busy ? "Backing up…" : "Back up now"}
           </Button>
         </>
@@ -54,29 +57,20 @@ function OpenBackupDialog({
         ) : null}
         .
       </p>
-      <form
-        className="gu-field"
-        onSubmit={(e) => {
-          e.preventDefault();
-          submit();
-        }}
+      <Field
+        label="Label (optional)"
+        hint="Letters, digits, - and _, up to 32 characters. Without a label the backup gets the next number."
+        error={valid ? undefined : "Letters, digits, - and _ only."}
       >
-        <label htmlFor="st-backup-label">
-          Label <span className="st-muted">(optional)</span>
-        </label>
-        <input
-          id="st-backup-label"
-          className="gu-input"
+        <TextInput
+          value={label}
+          onChange={setLabel}
           placeholder="pre-migration"
           maxLength={32}
-          value={label}
-          aria-invalid={!valid || undefined}
-          onChange={(e) => setLabel(e.target.value)}
+          autoComplete="off"
+          spellCheck={false}
         />
-        <span className="st-hint">
-          Letters, digits, - and _, up to 32 characters. Without a label the backup gets the next number.
-        </span>
-      </form>
+      </Field>
       {error ? (
         <p className="st-error" role="alert">
           {error}
@@ -117,10 +111,13 @@ function OpenRestoreDialog({
       open
       onClose={onClose}
       title={`Restore from ${backupName}`}
+      onSubmit={() => {
+        if (!busy) onRestore(target);
+      }}
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
-          <Button variant="danger" disabled={busy} onClick={() => onRestore(target)}>
+          <Button type="submit" variant="danger" disabled={busy}>
             {busy ? "Restoring…" : "Restore"}
           </Button>
         </>
@@ -129,16 +126,9 @@ function OpenRestoreDialog({
       <p className="gu-dialog-text">
         Replaces the data in the target database with this snapshot. A safety backup of the target is taken first.
       </p>
-      <div className="gu-field">
-        <label htmlFor="st-restore-target">Target database</label>
-        <select id="st-restore-target" className="gu-input" value={target} onChange={(e) => setTarget(e.target.value)}>
-          {databases.map((name) => (
-            <option key={name} value={name}>
-              {name}
-            </option>
-          ))}
-        </select>
-      </div>
+      <Field label="Target database">
+        <Select options={databases.map((name) => ({ value: name, label: name }))} value={target} onChange={setTarget} />
+      </Field>
       {error ? (
         <p className="st-error" role="alert">
           {error}

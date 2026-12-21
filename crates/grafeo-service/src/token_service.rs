@@ -33,13 +33,10 @@ impl TokenService {
         let plaintext = generate_token();
         let token_hash = hash_token(&plaintext);
 
-        let expires_at = expires_in.map(|secs| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64
-                + secs as i64
-        });
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let expires_at = expires_in.map(|secs| now.as_secs() as i64 + secs as i64);
 
         let record = TokenRecord {
             id,
@@ -49,7 +46,7 @@ impl TokenService {
                 role,
                 databases: scope.databases,
             },
-            created_at: chrono::Utc::now().to_rfc3339(),
+            created_at: crate::backup::millis_to_iso(now.as_millis() as u64),
             expires_at,
         };
 

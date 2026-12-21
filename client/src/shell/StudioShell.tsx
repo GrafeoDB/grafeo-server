@@ -1,6 +1,7 @@
 import { Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   AppShell,
+  Button,
   QueryTabs,
   ShortcutHelp,
   StatusBar,
@@ -8,10 +9,13 @@ import {
   TopBar,
   FORBIDDEN_NOTE,
   UNAUTHENTICATED_NOTE,
+  selectedText,
   type Shortcut,
 } from "@grafeo-db/ui";
 import { useServer } from "../context/ServerContext";
 import { useWorkbench } from "../context/WorkbenchContext";
+import { CHARACTER_KEYS, useExplorer, type Explorer } from "./explorer";
+import SignIn from "./SignIn";
 import StudioSidebar from "./StudioSidebar";
 import { EditorArea, InspectorArea, MainArea, ResultsArea } from "./Workbench";
 import { languageName, modelName, resultLine } from "./format";
@@ -31,19 +35,16 @@ const REFUSED_SHORT = {
   forbidden: FORBIDDEN_NOTE.split(".")[0],
 };
 
-function StudioStatus() {
+function StudioStatus({ explorer }: { explorer: Explorer }) {
   const { reachable, activeModel } = useServer();
+  const { ws } = explorer;
   const wb = useWorkbench();
   let state;
   if (reachable === false) state = <StatusItem tone="error">Server unreachable</StatusItem>;
   else if (wb.running) state = <StatusItem>Running query…</StatusItem>;
   else if (wb.refused) state = <StatusItem tone="error">{REFUSED_SHORT[wb.refused]}</StatusItem>;
-  else if (wb.error)
-    state = (
-      <StatusItem tone="error" title={wb.error}>
-        {wb.error}
-      </StatusItem>
-    );
+  // The graph area shows the error itself
+  else if (wb.error) state = <StatusItem tone="error">Query failed</StatusItem>;
   else state = <StatusItem tone="ok">Ready</StatusItem>;
   return (
     <StatusBar
@@ -56,7 +57,9 @@ function StudioStatus() {
       }
       end={
         <>
-          {wb.result && !wb.running ? <StatusItem>{resultLine(wb.result)}</StatusItem> : null}
+          {ws.selection.nodes.length >= 2 ? <StatusItem>{selectedText(ws.selection.nodes.length)}</StatusItem> : null}
+          {/* What the graph shows, after expand, remove and keep only */}
+          {ws.result && !wb.running ? <StatusItem>{resultLine(ws.result)}</StatusItem> : null}
           <StatusItem>{window.location.host}</StatusItem>
         </>
       }
@@ -71,9 +74,24 @@ function StudioStatus() {
 export default function StudioShell() {
   const { pathname } = useLocation();
   const navigate = useNavigate();
-  const { health } = useServer();
+  const { health, tokenSignIn, signOut } = useServer();
   const wb = useWorkbench();
+  const explorer = useExplorer();
   const onWorkbench = pathname === "/";
+
+  // A server that takes tokens asks for one before the Studio shows anything it would load with it. Until /health
+  // says whether it does, nothing shows: a page would ask the API, and a token server would refuse it.
+  if (tokenSignIn.waiting) return null;
+  if (tokenSignIn.needed) {
+    return (
+      <AppShell
+        variant="workbench"
+        top={<TopBar appName="Grafeo Studio" version={health?.version} />}
+        page={<SignIn />}
+        status={<StatusBar start={<StatusItem>Not signed in</StatusItem>} end={<StatusItem>{window.location.host}</StatusItem>} />}
+      />
+    );
+  }
 
   const top = (
     <TopBar
@@ -95,7 +113,14 @@ export default function StudioShell() {
           }}
         />
       }
-      help={<ShortcutHelp shortcuts={SHORTCUTS} />}
+      help={<ShortcutHelp shortcuts={[...SHORTCUTS, ...explorer.keys.shortcuts]} characterKeys={CHARACTER_KEYS} />}
+      actions={
+        tokenSignIn.signedIn ? (
+          <Button size="sm" variant="ghost" onClick={signOut}>
+            Sign out
+          </Button>
+        ) : undefined
+      }
     />
   );
 
@@ -108,12 +133,12 @@ export default function StudioShell() {
       sidebar={<StudioSidebar />}
       page={onWorkbench ? undefined : <Outlet />}
       editor={<EditorArea />}
-      main={<MainArea />}
-      inspector={<InspectorArea />}
-      inspectorOpen={wb.selectedId !== null && wb.result !== null && !wb.running}
-      onInspectorClose={() => wb.setSelectedId(null)}
-      results={<ResultsArea />}
-      status={<StudioStatus />}
+      main={<MainArea explorer={explorer} />}
+      inspector={<InspectorArea explorer={explorer} />}
+      inspectorOpen={explorer.inspector.open && wb.result !== null && !wb.running}
+      onInspectorClose={explorer.inspector.close}
+      results={<ResultsArea explorer={explorer} />}
+      status={<StudioStatus explorer={explorer} />}
     />
   );
 }

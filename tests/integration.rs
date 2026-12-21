@@ -178,6 +178,39 @@ async fn cypher_endpoint_works() {
     assert_ne!(rows.as_slice(), [] as [serde_json::Value; 0]);
 }
 
+/// `/cypher` binds `params`; it used to answer 400 `Missing parameter: $x`.
+#[tokio::test]
+async fn cypher_endpoint_binds_parameters() {
+    let base = spawn_server().await;
+    let resp = Client::new()
+        .post(format!("{base}/cypher"))
+        .json(&json!({"query": "RETURN $x AS x", "params": {"x": 41}}))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["rows"][0][0], 41, "{body}");
+}
+
+/// `/sparql` binds `params`; the variable used to stay unbound (null).
+#[cfg(feature = "sparql")]
+#[tokio::test]
+async fn sparql_endpoint_binds_parameters() {
+    let base = spawn_server().await;
+    let resp = Client::new()
+        .post(format!("{base}/sparql"))
+        .json(&json!({"query": "SELECT ?x WHERE { BIND($x AS ?x) }", "params": {"x": 41}}))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["rows"][0][0]["$term"]["value"], "41", "{body}");
+}
+
 // ---------------------------------------------------------------------------
 // Transaction lifecycle
 // ---------------------------------------------------------------------------
@@ -473,6 +506,56 @@ async fn swagger_ui_serves_html() {
     assert!(content_type.contains("text/html"));
 }
 
+/// Swagger UI and the OpenAPI document load without credentials, so a
+/// token-only server's docs open in a browser. The document names the
+/// credentials the server takes, for Swagger UI's Authorize button, and the
+/// API itself stays closed.
+#[cfg(feature = "auth")]
+#[tokio::test]
+async fn api_docs_open_without_credentials_and_name_them() {
+    let client = Client::new();
+    let doc = |base: String| {
+        let client = client.clone();
+        async move {
+            let resp = client
+                .get(format!("{base}/api/openapi.json"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.json::<Value>().await.unwrap()
+        }
+    };
+
+    let token_only = spawn_server_with_auth("secret-token").await;
+    let resp = client
+        .get(format!("{token_only}/api/docs/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = doc(token_only.clone()).await;
+    let schemes = &body["components"]["securitySchemes"];
+    assert_eq!(schemes["bearer"]["type"], "http", "{schemes}");
+    assert_eq!(schemes["bearer"]["scheme"], "bearer", "{schemes}");
+    assert!(schemes.get("basic").is_none(), "{schemes}");
+    assert_eq!(body["security"], json!([{"bearer": []}]));
+    let resp = client.get(format!("{token_only}/db")).send().await.unwrap();
+    assert_eq!(resp.status(), 401, "the API stays closed");
+
+    let basic = spawn_server_with_basic_auth("admin", "secret").await;
+    let body = doc(basic).await;
+    assert_eq!(
+        body["components"]["securitySchemes"]["basic"]["scheme"],
+        "basic"
+    );
+    assert_eq!(body["security"], json!([{"bearer": []}, {"basic": []}]));
+
+    // A server without credentials asks for none
+    let body = doc(spawn_server().await).await;
+    assert!(body.get("security").is_none(), "{}", body["security"]);
+}
+
 // ---------------------------------------------------------------------------
 // Example query validation
 // ---------------------------------------------------------------------------
@@ -608,7 +691,11 @@ async fn readme_examples_sparql() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["rows"][0][0], "Alice", "{body}");
+    assert_eq!(
+        body["rows"][0][0],
+        json!({"$term": {"type": "literal", "value": "Alice"}}),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -671,6 +758,28 @@ async fn sidebar_examples() {
         body["rows"].as_array().unwrap().as_slice(),
         [] as [serde_json::Value; 0]
     );
+    // The Cypher versions the Studio runs in a Cypher tab
+    for query in [
+        "CREATE (:Person {name: 'Richard Hendricks'})-[:KNOWS]->(:Person {name: 'Jared Dunn'})",
+        "MATCH (n) RETURN n LIMIT 25",
+        "MATCH (a)-[r]->(b) RETURN a, r, b LIMIT 25",
+        "MATCH (n) RETURN count(n) AS nodes",
+        "MATCH (n) RETURN DISTINCT labels(n) AS labels",
+        "MATCH (p:Person {name: 'Richard Hendricks'})-[r]-(other) RETURN p, r, other",
+    ] {
+        let resp = client
+            .post(format!("{base}/query"))
+            .json(&json!({"query": query, "language": "cypher"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "{query}: {}",
+            resp.text().await.unwrap()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,6 +1176,57 @@ async fn system_resources_endpoint() {
     assert!(defaults["memory_limit_bytes"].as_u64().unwrap() > 0);
     assert_eq!(defaults["backward_edges"], true);
     assert!(defaults["threads"].as_u64().unwrap() > 0);
+    assert_eq!(defaults["storage_mode"], "InMemory");
+    assert_eq!(defaults["wal_enabled"], false);
+}
+
+/// On a server with a data directory a new database is persistent unless
+/// asked otherwise: the Studio's New database dialog sends these defaults
+/// as they are.
+#[tokio::test]
+async fn a_persistent_server_defaults_new_databases_to_persistent() {
+    let (base, _data, _backups) = spawn_server_with_backup().await;
+    let client = Client::new();
+    let body: Value = client
+        .get(format!("{base}/system/resources"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let defaults = &body["defaults"];
+    assert_eq!(defaults["storage_mode"], "Persistent", "{body}");
+    assert_eq!(defaults["wal_enabled"], true, "{body}");
+
+    let resp = client
+        .post(format!("{base}/db"))
+        .json(&json!({
+            "name": "kept",
+            "database_type": "Lpg",
+            "storage_mode": defaults["storage_mode"],
+            "options": {
+                "memory_limit_bytes": defaults["memory_limit_bytes"],
+                "wal_enabled": defaults["wal_enabled"],
+                "wal_durability": defaults["wal_durability"],
+                "backward_edges": defaults["backward_edges"],
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let info: Value = client
+        .get(format!("{base}/db/kept"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["storage_mode"], "persistent", "{info}");
+    assert_eq!(info["persistent"], true, "{info}");
+    assert_eq!(info["wal_enabled"], true, "{info}");
 }
 
 #[tokio::test]
@@ -1274,11 +1434,11 @@ async fn query_with_timeout_ms_succeeds() {
 }
 
 #[tokio::test]
-async fn query_with_timeout_zero_disables() {
+async fn query_with_timeout_zero_takes_the_server_timeout() {
     let base = spawn_server().await;
     let client = Client::new();
 
-    // timeout_ms: 0 means disabled for this query
+    // timeout_ms: 0 runs under the server's timeout
     let resp = client
         .post(format!("{base}/query"))
         .json(&json!({"query": "MATCH (n) RETURN count(n)", "timeout_ms": 0}))
@@ -1355,6 +1515,9 @@ async fn health_exempt_from_auth() {
     let client = Client::new();
 
     let resp = client.get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    // A Kubernetes readiness probe sends no token either
+    let resp = client.get(format!("{base}/ready")).send().await.unwrap();
     assert_eq!(resp.status(), 200);
 }
 
@@ -2121,6 +2284,49 @@ async fn gwp_call_grafeo_search_text() {
     assert!(!rows.is_empty(), "expected at least one match for 'fox'");
 
     session.close().await.unwrap();
+}
+
+/// Serves `service` over GWP alone; returns its endpoint.
+#[cfg(feature = "gwp")]
+async fn serve_gwp(service: grafeo_service::ServiceState) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    drop(listener);
+    let backend = grafeo_gwp::GrafeoBackend::new(service);
+    tokio::spawn(async move {
+        gwp::server::GqlServer::start(backend, addr).await.unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    format!("http://{addr}")
+}
+
+/// A GWP search error answers with the gRPC status of its kind, as
+/// `/search/*` answers with the HTTP status of its kind; every one was
+/// `NOT_FOUND`, a database being restored included.
+#[cfg(all(feature = "gwp", feature = "vector-index"))]
+#[tokio::test]
+async fn gwp_search_errors_keep_their_status() {
+    let service = grafeo_service::ServiceState::new_in_memory(300);
+    let endpoint = serve_gwp(service.clone()).await;
+    let conn = gwp::client::GqlConnection::connect(&endpoint)
+        .await
+        .unwrap();
+    let mut search = conn.create_search_client();
+    let mut code_of = async |graph: &str| {
+        let params =
+            gwp::server::VectorSearchParams::new(graph, "Doc", "embedding", vec![0.1, 0.2], 3);
+        match search.vector_search(params).await {
+            Err(gwp::error::GqlError::Grpc(status)) => status.code(),
+            other => panic!("{graph}: {other:?}"),
+        }
+    };
+
+    assert_eq!(code_of("nowhere").await, tonic::Code::NotFound);
+    // No vector index on Doc.embedding: the engine refuses the request.
+    assert_eq!(code_of("default").await, tonic::Code::InvalidArgument);
+    let default = service.databases().get("default").unwrap();
+    assert!(default.set_restoring());
+    assert_eq!(code_of("default").await, tonic::Code::Unavailable);
 }
 
 #[cfg(feature = "gwp")]
@@ -5847,8 +6053,8 @@ async fn websocket_subscription_ends_when_its_database_is_dropped() {
             schema_filename: None,
         })
         .unwrap();
+    // A primary opens it with CDC on.
     let db = state.databases().get("gone").unwrap().db();
-    db.set_cdc_enabled(true);
     let base = spawn_server_from_state(state.clone()).await;
     let ws_url = base.replace("http://", "ws://") + "/ws";
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
@@ -6265,6 +6471,94 @@ async fn bolt_route_returns_routing_table() {
     }
 
     session.close().await.unwrap();
+}
+
+/// The addresses of every role in the routing table ROUTE answers with, for
+/// a driver that says it dialed `dialed`.
+#[cfg(feature = "bolt")]
+async fn routed_addresses(bolt_addr: SocketAddr, dialed: Option<&str>) -> Vec<String> {
+    use boltr::types::{BoltDict, BoltValue};
+    let mut session = boltr::client::BoltSession::connect(bolt_addr)
+        .await
+        .unwrap();
+    let routing: BoltDict = dialed
+        .map(|address| {
+            (
+                "address".to_string(),
+                BoltValue::String(address.to_string()),
+            )
+        })
+        .into_iter()
+        .collect();
+    let conn = session.connection();
+    conn.send(&boltr::message::request::ClientMessage::Route {
+        routing,
+        bookmarks: vec![],
+        extra: BoltDict::new(),
+    })
+    .await
+    .unwrap();
+    let boltr::message::response::ServerMessage::Success { metadata } = conn.recv().await.unwrap()
+    else {
+        panic!("expected SUCCESS after ROUTE");
+    };
+    let Some(BoltValue::Dict(rt)) = metadata.get("rt") else {
+        panic!("no routing table in {metadata:?}");
+    };
+    let Some(BoltValue::List(servers)) = rt.get("servers") else {
+        panic!("no servers in {rt:?}");
+    };
+    let mut addresses = Vec::new();
+    for server in servers {
+        let BoltValue::Dict(server) = server else {
+            panic!("a server is a dict: {server:?}");
+        };
+        let Some(BoltValue::List(list)) = server.get("addresses") else {
+            panic!("no addresses in {server:?}");
+        };
+        addresses.extend(list.iter().filter_map(|a| a.as_str().map(str::to_owned)));
+    }
+    session.close().await.unwrap();
+    addresses
+}
+
+/// Bound to every interface (the Docker images bind 0.0.0.0), ROUTE answers
+/// with the address the driver dialed: it used to answer `0.0.0.0:7687`, so
+/// `neo4j://` drivers found no server to write to. A specific bind address
+/// is still the one advertised.
+#[cfg(feature = "bolt")]
+#[tokio::test]
+async fn bolt_route_advertises_a_reachable_address() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    drop(listener);
+    // As main.rs wires a `--host 0.0.0.0` server; the test listens on loopback.
+    let unspecified = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), addr.port());
+    let backend =
+        grafeo_boltr::GrafeoBackend::new(grafeo_service::ServiceState::new_in_memory(300))
+            .with_advertise_addr(unspecified);
+    tokio::spawn(async move {
+        grafeo_boltr::serve(backend, addr, grafeo_boltr::BoltrOptions::default())
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let dialed = format!("localhost:{}", addr.port());
+    for addresses in [
+        routed_addresses(addr, Some(&dialed)).await,
+        routed_addresses(addr, None).await,
+    ] {
+        assert_eq!(addresses.len(), 3, "{addresses:?}");
+        assert!(addresses.iter().all(|a| *a == dialed), "{addresses:?}");
+    }
+
+    let (_http, bolt_addr) = spawn_server_with_bolt().await;
+    let addresses = routed_addresses(bolt_addr, Some("elsewhere:7687")).await;
+    assert!(
+        addresses.iter().all(|a| *a == bolt_addr.to_string()),
+        "{addresses:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -7676,12 +7970,16 @@ async fn auth_sync_endpoints_check_role_and_database_scope() {
             ),
         ],
     );
+    // Sync needs CDC, which a database takes at its open: put one opened
+    // with it under the name, as a restore does.
     service
         .databases()
         .get("default")
         .unwrap()
-        .db()
-        .set_cdc_enabled(true);
+        .swap_db(std::sync::Arc::new(
+            grafeo_engine::GrafeoDB::with_config(grafeo_engine::Config::in_memory().with_cdc())
+                .unwrap(),
+        ));
     let base = spawn_server_from_state(grafeo_server::AppState::new(
         service,
         vec![],
@@ -8471,6 +8769,26 @@ async fn ready_endpoint_returns_200() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn a_body_limit_of_zero_is_the_default_2_mb() {
+    let state = grafeo_server::AppState::with_config(
+        grafeo_service::ServiceState::new_in_memory(300),
+        vec![],
+        grafeo_service::types::EnabledFeatures::default(),
+        vec![],
+        0,
+        1000,
+    );
+    let base = spawn_server_from_state(state).await;
+    let resp = Client::new()
+        .post(format!("{base}/query"))
+        .json(&json!({"query": "RETURN 1 AS one"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
 async fn batch_exceeding_max_size_rejected() {
     let state = grafeo_server::AppState::with_config(
         grafeo_service::ServiceState::new_in_memory(300),
@@ -8949,7 +9267,7 @@ async fn bolt_summary_reports_write_stats() {
         .unwrap();
 
     let result = session
-        .run("INSERT (:BoltCounted {name: 'Alix'})-[:KNOWS]->(:BoltCounted {name: 'Gus'})")
+        .run("CREATE (:BoltCounted {name: 'Alix'})-[:KNOWS]->(:BoltCounted {name: 'Gus'})")
         .await
         .unwrap();
     let Some(BoltValue::Dict(stats)) = result.summary.get("stats") else {
@@ -9468,6 +9786,272 @@ async fn gwp_concurrent_merge_is_gqlstatus_40001() {
     assert_eq!(code, "40001", "a MERGE conflict is a serialization failure");
 }
 
+/// Counts the `:Marker` nodes over HTTP.
+async fn http_marker_count(client: &Client, base: &str) -> Value {
+    let resp = client
+        .post(format!("{base}/query"))
+        .json(&json!({"query": "MATCH (n:Marker) RETURN count(n) AS c"}))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = resp.json().await.unwrap();
+    body["rows"][0][0].clone()
+}
+
+/// Inserts `:Acct {id: 1}` over HTTP.
+async fn http_insert_acct(client: &Client, base: &str) {
+    let resp = client
+        .post(format!("{base}/query"))
+        .json(&json!({"query": "INSERT (:Acct {id: 1, v: 0})"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+/// Begins an HTTP transaction that writes `:Acct {id: 1}`, so another open
+/// transaction's write of the node conflicts (the first writer wins);
+/// returns the writer's session id.
+async fn http_acct_writer(client: &Client, base: &str) -> String {
+    let writer = http_begin(client, base).await;
+    let (status, body) =
+        http_tx_query(client, base, &writer, "MATCH (n:Acct {id: 1}) SET n.v = 1").await;
+    assert_eq!(status, 200, "{body}");
+    writer
+}
+
+/// A write conflict rolls the whole transaction back, as a conflict says
+/// ("nothing of the transaction took effect"): a later statement and the
+/// commit answer 409 saying so, where they ran and committed the writes
+/// before and after the conflict.
+#[tokio::test]
+async fn http_write_conflict_rolls_the_transaction_back() {
+    let base = spawn_server().await;
+    let client = Client::new();
+    http_insert_acct(&client, &base).await;
+    let tx = http_begin(&client, &base).await;
+    let (status, body) = http_tx_query(&client, &base, &tx, "INSERT (:Marker {n: 1})").await;
+    assert_eq!(status, 200, "{body}");
+    let writer = http_acct_writer(&client, &base).await;
+
+    let (status, body) =
+        http_tx_query(&client, &base, &tx, "MATCH (n:Acct {id: 1}) SET n.v = 2").await;
+    assert_eq!(status, 409, "{body}");
+    let (status, body) = http_commit(&client, &base, &writer).await;
+    assert_eq!(status, 200, "{body}");
+
+    let (status, body) = http_tx_query(&client, &base, &tx, "INSERT (:Marker {n: 2})").await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], "conflict", "{body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("rolled back")),
+        "{body}"
+    );
+    let (status, body) = http_commit(&client, &base, &tx).await;
+    assert_eq!(status, 409, "the commit is refused: {body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("rolled back")),
+        "{body}"
+    );
+    assert_eq!(http_marker_count(&client, &base).await, 0);
+}
+
+/// Over GWP a write conflict rolls the transaction back too: the conflict is
+/// 40001, a later statement and the commit 25I02 (transaction in a failed
+/// state), nothing of it persists, and the session begins a new one.
+#[cfg(feature = "gwp")]
+#[tokio::test]
+async fn gwp_write_conflict_rolls_the_transaction_back() {
+    let (http, gwp_endpoint) = spawn_server_with_gwp().await;
+    let client = Client::new();
+    http_insert_acct(&client, &http).await;
+    let conn = gwp::client::GqlConnection::connect(&gwp_endpoint)
+        .await
+        .unwrap();
+    let mut session = conn.create_session().await.unwrap();
+    let mut tx = session.begin_transaction().await.unwrap();
+    let mut cursor = tx.execute_simple("INSERT (:Marker {n: 1})").await.unwrap();
+    assert!(cursor.is_success().await.unwrap());
+    let writer = http_acct_writer(&client, &http).await;
+
+    let mut code_of = async |statement: &str| {
+        let mut cursor = tx.execute_simple(statement).await.unwrap();
+        assert!(!cursor.is_success().await.unwrap(), "{statement}");
+        let summary = cursor.summary().await.unwrap().cloned().unwrap();
+        summary.status.unwrap().code
+    };
+    assert_eq!(code_of("MATCH (n:Acct {id: 1}) SET n.v = 2").await, "40001");
+    let (status, body) = http_commit(&client, &http, &writer).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(code_of("INSERT (:Marker {n: 2})").await, "25I02");
+    match tx.commit().await {
+        Err(gwp::error::GqlError::Status { status }) => assert_eq!(status.code, "25I02"),
+        other => panic!("expected 25I02 from the commit, got {other:?}"),
+    }
+    assert_eq!(http_marker_count(&client, &http).await, 0);
+
+    let mut tx = session.begin_transaction().await.unwrap();
+    let mut cursor = tx.execute_simple("INSERT (:Marker {n: 3})").await.unwrap();
+    assert!(cursor.is_success().await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(http_marker_count(&client, &http).await, 1);
+}
+
+/// `--query-timeout` holds over GWP as over HTTP: a statement that runs past
+/// it fails at the timeout with GQLSTATUS 25I03, where GWP ran it to its end,
+/// and stops, so the session runs its next statement at once.
+#[cfg(feature = "gwp")]
+#[tokio::test]
+async fn gwp_statement_past_the_query_timeout_is_gqlstatus_25i03() {
+    let config = grafeo_service::ServiceConfig {
+        data_dir: None,
+        read_only: false,
+        allow_external_access: false,
+        session_ttl: 300,
+        query_timeout: 1,
+        rate_limit: 0,
+        rate_limit_window: 60,
+        #[cfg(feature = "auth")]
+        auth_token: None,
+        #[cfg(feature = "auth")]
+        auth_user: None,
+        #[cfg(feature = "auth")]
+        auth_password: None,
+        #[cfg(feature = "auth")]
+        token_store_path: None,
+        #[cfg(feature = "replication")]
+        replication_mode: grafeo_service::replication::ReplicationMode::Standalone,
+        backup_dir: None,
+        backup_retention: None,
+        audit: None,
+    };
+    let endpoint = serve_gwp(grafeo_service::ServiceState::new(&config)).await;
+    let conn = gwp::client::GqlConnection::connect(&endpoint)
+        .await
+        .unwrap();
+    let mut session = conn.create_session().await.unwrap();
+
+    let started = std::time::Instant::now();
+    let mut cursor = session
+        .execute_simple("FOR x IN range(1, 300000000) FILTER x % 7 = 99 RETURN count(x) AS c")
+        .await
+        .unwrap();
+    assert!(!cursor.is_success().await.unwrap());
+    let summary = cursor.summary().await.unwrap().cloned().unwrap();
+    assert_eq!(summary.status.unwrap().code, "25I03");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "answered at the timeout, took {:?}",
+        started.elapsed()
+    );
+
+    let started = std::time::Instant::now();
+    let mut cursor = session.execute_simple("RETURN 1 AS one").await.unwrap();
+    assert!(cursor.is_success().await.unwrap());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the timed-out statement stopped, took {:?}",
+        started.elapsed()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// An unavailable database: its own code over GWP (08I01) and Bolt
+// ---------------------------------------------------------------------------
+
+/// Closes the default database under its open sessions, as a restore or a
+/// delete does.
+#[cfg(any(feature = "gwp", feature = "bolt"))]
+fn close_default(service: &grafeo_service::ServiceState) {
+    service
+        .databases()
+        .get("default")
+        .unwrap()
+        .db()
+        .close()
+        .unwrap();
+}
+
+/// A database closed under a session is GQLSTATUS 08I01 (class 08,
+/// connection exception, sent as gRPC `UNAVAILABLE`), for a commit and for a
+/// statement, which were a plain transaction error and a syntax error (42001).
+#[cfg(feature = "gwp")]
+#[tokio::test]
+async fn gwp_unavailable_database_is_gqlstatus_08i01() {
+    let service = grafeo_service::ServiceState::new_in_memory(300);
+    let endpoint = serve_gwp(service.clone()).await;
+    let conn = gwp::client::GqlConnection::connect(&endpoint)
+        .await
+        .unwrap();
+    let mut session = conn.create_session().await.unwrap();
+    let mut tx = session.begin_transaction().await.unwrap();
+    let mut cursor = tx.execute_simple("INSERT (:Probe)").await.unwrap();
+    assert!(cursor.is_success().await.unwrap());
+    close_default(&service);
+
+    match tx.commit().await {
+        Err(gwp::error::GqlError::Status { status }) => assert_eq!(status.code, "08I01"),
+        other => panic!("expected 08I01 from the commit, got {other:?}"),
+    }
+    let mut cursor = session
+        .execute("RETURN 1 AS one", std::collections::HashMap::new())
+        .await
+        .unwrap();
+    assert!(!cursor.is_success().await.unwrap());
+    let summary = cursor.summary().await.unwrap().cloned().unwrap();
+    assert_eq!(summary.status.unwrap().code, "08I01");
+}
+
+/// A database closed under a session is the transient `DatabaseUnavailable`
+/// over Bolt, for a commit and for a statement.
+#[cfg(feature = "bolt")]
+#[tokio::test]
+async fn bolt_unavailable_database_is_a_transient_error() {
+    let service = grafeo_service::ServiceState::new_in_memory(300);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    drop(listener);
+    let backend = grafeo_boltr::GrafeoBackend::new(service.clone()).with_advertise_addr(addr);
+    tokio::spawn(async move {
+        grafeo_boltr::serve(backend, addr, grafeo_boltr::BoltrOptions::default())
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let mut session = boltr::client::BoltSession::connect(addr).await.unwrap();
+    session.begin().await.unwrap();
+    let _summary = session.run("CREATE (:Probe)").await.unwrap();
+    close_default(&service);
+
+    let unavailable = "Neo.TransientError.General.DatabaseUnavailable";
+    // The client keeps only the message of a failed COMMIT, so read its
+    // FAILURE: `code` up to Bolt 5.6, `neo4j_code` from 5.7.
+    let conn = session.connection();
+    conn.send(&boltr::message::ClientMessage::Commit)
+        .await
+        .unwrap();
+    match conn.recv().await.unwrap() {
+        boltr::message::ServerMessage::Failure { metadata } => {
+            let code = metadata
+                .get("neo4j_code")
+                .or_else(|| metadata.get("code"))
+                .and_then(|v| v.as_str());
+            assert_eq!(code, Some(unavailable), "{metadata:?}");
+        }
+        other => panic!("expected a FAILURE from the commit, got {other:?}"),
+    }
+    let mut session = boltr::client::BoltSession::connect(addr).await.unwrap();
+    match session.run("RETURN 1 AS one").await {
+        Err(boltr::BoltError::Query { code, .. }) => assert_eq!(code, unavailable),
+        other => panic!("expected a FAILURE from the statement, got {other:?}"),
+    }
+}
+
 /// The concurrent MERGE conflict over Bolt is a transient error, which drivers
 /// retry in a managed transaction.
 #[cfg(feature = "bolt")]
@@ -9671,6 +10255,66 @@ async fn bolt_unknown_language_is_refused() {
     );
 }
 
+/// Bolt runs Cypher unless the `language` extra names another language:
+/// Neo4j drivers cannot set it, and Cypher-only syntax used to fail as GQL.
+#[cfg(feature = "bolt")]
+#[tokio::test]
+async fn bolt_runs_cypher_by_default() {
+    use boltr::types::{BoltDict, BoltValue};
+    let (_http, bolt_addr) = spawn_server_with_bolt().await;
+    let mut session = boltr::client::BoltSession::connect(bolt_addr)
+        .await
+        .unwrap();
+    for (statement, expected) in [
+        ("WITH 1 AS x RETURN x", BoltValue::Integer(1)),
+        (
+            "CREATE (n:Projected {name: 'Alix', age: 30}) RETURN n {.name}",
+            BoltValue::Dict(BoltDict::from([(
+                "name".to_string(),
+                BoltValue::String("Alix".to_string()),
+            )])),
+        ),
+        (
+            "RETURN [x IN range(1, 3) | x * 2]",
+            BoltValue::List(vec![
+                BoltValue::Integer(2),
+                BoltValue::Integer(4),
+                BoltValue::Integer(6),
+            ]),
+        ),
+        ("RETURN 1.5", BoltValue::Float(1.5)),
+    ] {
+        let result = session
+            .run(statement)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+        assert_eq!(result.records[0][0], expected, "{statement}");
+    }
+
+    let params = std::collections::HashMap::from([("x".to_string(), BoltValue::Integer(41))]);
+    let result = session
+        .run_with_params("WITH $x AS x RETURN x + 1", params, BoltDict::new())
+        .await
+        .unwrap();
+    assert_eq!(result.records[0][0], BoltValue::Integer(42));
+
+    // The extra still selects GQL, whose INSERT Cypher does not have.
+    let gql = BoltDict::from([("language".to_string(), BoltValue::String("gql".into()))]);
+    let inserted = session
+        .run_with_params(
+            "INSERT (:InsertedOverBolt)",
+            std::collections::HashMap::new(),
+            gql,
+        )
+        .await
+        .unwrap();
+    let Some(BoltValue::Dict(stats)) = inserted.summary.get("stats") else {
+        panic!("expected a stats dict in {:?}", inserted.summary);
+    };
+    assert_eq!(stats.get("nodes-created"), Some(&BoltValue::Integer(1)));
+    session.close().await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Exact decimals (engine 0.6: a GQL number with a point is a decimal)
 // ---------------------------------------------------------------------------
@@ -9720,7 +10364,15 @@ async fn bolt_returns_a_decimal_as_its_text() {
     let mut session = boltr::client::BoltSession::connect(bolt_addr)
         .await
         .unwrap();
-    let result = session.run("RETURN 1.50 AS d").await.unwrap();
+    // A decimal literal is GQL's; Bolt's default Cypher reads 1.50 as a float.
+    let gql = boltr::types::BoltDict::from([(
+        "language".to_string(),
+        boltr::types::BoltValue::String("gql".to_string()),
+    )]);
+    let result = session
+        .run_with_params("RETURN 1.50 AS d", std::collections::HashMap::new(), gql)
+        .await
+        .unwrap();
     assert_eq!(
         result.records[0][0],
         boltr::types::BoltValue::String("1.50".to_string())
@@ -9743,7 +10395,7 @@ async fn insert_rdf_terms(client: &Client, base: &str) {
 }
 
 #[tokio::test]
-async fn sparql_rows_hold_plain_values() {
+async fn sparql_rows_hold_term_tags() {
     let base = spawn_server().await;
     let client = Client::new();
     insert_rdf_terms(&client, &base).await;
@@ -9755,9 +10407,18 @@ async fn sparql_rows_hold_plain_values() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
+    let term = |term: Value| json!({ "$term": term });
     assert_eq!(
         body["rows"][0],
-        json!(["http://example.org/alix", "Alix", 30]),
+        json!([
+            term(json!({"type": "uri", "value": "http://example.org/alix"})),
+            term(json!({"type": "literal", "value": "Alix", "xml:lang": "en"})),
+            term(json!({
+                "type": "literal",
+                "value": "30",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+            })),
+        ]),
         "{body}"
     );
 }
@@ -10213,6 +10874,591 @@ async fn gwp_auth_catalog_needs_a_session() {
     assert_eq!(
         graph_names(&catalog.list_graphs("default").await.unwrap()),
         vec!["authorized"]
+    );
+    session.close().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Points, timestamps and warnings (grafeo 0.6.4)
+// ---------------------------------------------------------------------------
+
+/// Runs one GQL query over HTTP with parameters and returns the JSON body.
+async fn query_json(base: &str, query: &str, params: Value) -> Value {
+    let resp = Client::new()
+        .post(format!("{base}/query"))
+        .json(&json!({"query": query, "params": params}))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn points_go_in_and_out_as_point_tags() {
+    let base = spawn_server().await;
+    let body = query_json(
+        &base,
+        "CREATE (n:Place {name: 'Amsterdam', loc: $amsterdam}) \
+         RETURN n.loc AS amsterdam, $summit AS summit, $grid AS grid, $refused AS refused",
+        json!({
+            "amsterdam": {"$point": {"crs": "WGS-84", "longitude": 4.9041, "latitude": 52.3676}},
+            "summit": {"$point": {"x": 6.8652, "y": 45.8326, "z": 4805.59, "srid": 4979}},
+            "grid": {"$point": {"x": 3, "y": -0.5}},
+            "refused": {"$point": {"x": 1.0}},
+        }),
+    )
+    .await;
+    assert_eq!(
+        body["rows"][0],
+        json!([
+            {"$point": {"crs": "wgs-84", "longitude": 4.9041, "latitude": 52.3676}},
+            {"$point": {"crs": "wgs-84-3d", "longitude": 6.8652, "latitude": 45.8326, "height": 4805.59}},
+            {"$point": {"crs": "cartesian", "x": 3.0, "y": -0.5}},
+            {"$point": {"x": 1.0}},
+        ]),
+        "{body}"
+    );
+    // The stored point reads back as a point.
+    let body = query_json(
+        &base,
+        "MATCH (n:Place) WHERE n.loc = $loc RETURN n.name, n.loc.latitude",
+        json!({"loc": {"$point": {"longitude": 4.9041, "latitude": 52.3676}}}),
+    )
+    .await;
+    assert_eq!(body["rows"], json!([["Amsterdam", 52.3676]]), "{body}");
+}
+
+#[cfg(feature = "spatial")]
+#[tokio::test]
+async fn point_functions_return_point_tags() {
+    let base = spawn_server().await;
+    let body = query_json(
+        &base,
+        "RETURN point({x: 1, y: 2, z: 3}) AS p, \
+         distance(point({longitude: 0, latitude: 0}), point({longitude: 0, latitude: 0})) AS d",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        body["rows"][0],
+        json!([{"$point": {"crs": "cartesian-3d", "x": 1.0, "y": 2.0, "z": 3.0}}, 0.0]),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn timestamps_go_in_and_out_as_micros() {
+    let base = spawn_server().await;
+    let body = query_json(
+        &base,
+        "RETURN $t AS t",
+        json!({"t": {"$timestamp_us": 1_705_314_600_123_456_i64}}),
+    )
+    .await;
+    assert_eq!(
+        body["rows"][0][0],
+        json!({"$timestamp_us": 1_705_314_600_123_456_i64}),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn tagged_values_go_in_and_out_as_grafeo_writes_them() {
+    let base = spawn_server().await;
+    let tags = json!({
+        "b": {"$bytes": "AQID/w=="},
+        "z": {"$zoned_datetime": "2024-06-15T10:30:00+05:30"},
+        "f": {"$float": "-Infinity"},
+    });
+    let body = query_json(&base, "RETURN $b AS b, $z AS z, $f AS f", tags.clone()).await;
+    assert_eq!(
+        body["rows"][0],
+        json!([tags["b"], tags["z"], tags["f"]]),
+        "{body}"
+    );
+    query_json(&base, "INSERT (:A {n: 1})-[:R]->(:B {n: 2})", json!({})).await;
+    let body = query_json(&base, "MATCH p = (:A)-[:R]->(:B) RETURN p", json!({})).await;
+    let path = &body["rows"][0][0]["$path"];
+    assert_eq!(path["nodes"].as_array().map(Vec::len), Some(2), "{body}");
+    assert_eq!(path["edges"].as_array().map(Vec::len), Some(1), "{body}");
+}
+
+#[tokio::test]
+async fn params_are_plain_json_values() {
+    let base = spawn_server().await;
+    let body = query_json(
+        &base,
+        "RETURN $name AS name, $age + 1 AS next, $tags AS tags",
+        json!({"name": "Alix", "age": 30, "tags": ["a", "b"]}),
+    )
+    .await;
+    assert_eq!(body["rows"][0], json!(["Alix", 31, ["a", "b"]]), "{body}");
+    let resp = Client::new()
+        .post(format!("{base}/query"))
+        .json(&json!({"query": "RETURN 1", "params": [1, 2]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+}
+
+#[tokio::test]
+async fn query_responses_list_their_warnings() {
+    let base = spawn_server().await;
+    let body = query_json(&base, "RETURN 1 AS one", json!({})).await;
+    assert_eq!(body["warnings"], json!([]), "{body}");
+
+    let body = query_json(
+        &base,
+        "RETURN [1] + [2] AS l, ZONED DATETIME '2024-01-15T10:30:00+01:00' AS z",
+        json!({}),
+    )
+    .await;
+    let warnings = body["warnings"].as_array().unwrap();
+    let codes: Vec<&str> = warnings
+        .iter()
+        .map(|w| w["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["01X01", "01X02"], "{body}");
+    assert!(
+        warnings.iter().all(|w| w["kind"] == "deprecation"),
+        "{body}"
+    );
+    assert!(
+        warnings[1]["message"].as_str().unwrap().contains("`||`"),
+        "{body}"
+    );
+
+    // The batch endpoint carries them per statement.
+    let resp = Client::new()
+        .post(format!("{base}/batch"))
+        .json(&json!({"queries": [{"query": "RETURN 1"}, {"query": "RETURN [1] + [2]"}]}))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["results"][0]["warnings"], json!([]), "{body}");
+    assert_eq!(body["results"][1]["warnings"][0]["code"], "01X02", "{body}");
+}
+
+#[tokio::test]
+async fn health_says_whether_credentials_and_tokens_are_kept() {
+    let base = spawn_server().await;
+    let body: Value = Client::new()
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        body["auth"],
+        json!({"credentials": false, "basic": false, "token_store": false}),
+        "{body}"
+    );
+    assert_eq!(body["backups"], false, "{body}");
+
+    let (with_backups, _data, _backups) = spawn_server_with_backup().await;
+    let body: Value = Client::new()
+        .get(format!("{with_backups}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["backups"], true, "{body}");
+}
+
+#[cfg(feature = "auth")]
+#[tokio::test]
+async fn health_flags_follow_the_auth_configuration() {
+    let health = |base: String| async move {
+        let body: Value = Client::new()
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        [
+            body["auth"]["credentials"].clone(),
+            body["auth"]["basic"].clone(),
+            body["auth"]["token_store"].clone(),
+        ]
+    };
+    let token_only = spawn_server_with_auth("secret-token").await;
+    assert_eq!(
+        health(token_only).await,
+        [true, false, false].map(Value::from)
+    );
+    let basic = spawn_server_with_basic_auth("admin", "secret").await;
+    assert_eq!(health(basic).await, [true, true, false].map(Value::from));
+    let (with_store, _, _) = spawn_server_with_token_store("admin-token", vec![]).await;
+    assert_eq!(
+        health(with_store).await,
+        [true, false, true].map(Value::from)
+    );
+}
+
+#[cfg(feature = "gwp")]
+#[tokio::test]
+async fn gwp_points_and_timestamps_round_trip() {
+    let (_http, gwp_endpoint) = spawn_server_with_gwp().await;
+    let conn = gwp::client::GqlConnection::connect(&gwp_endpoint)
+        .await
+        .unwrap();
+    let mut session = conn.create_session().await.unwrap();
+    let field = |name: &str, value: gwp::types::Value| gwp::types::Field {
+        name: name.to_string(),
+        value,
+    };
+    let point = gwp::types::Value::Record(gwp::types::Record {
+        fields: vec![field(
+            "$point",
+            gwp::types::Value::Record(gwp::types::Record {
+                fields: vec![
+                    field("crs", gwp::types::Value::String("cartesian".to_string())),
+                    field("x", gwp::types::Value::Float(3.0)),
+                    field("y", gwp::types::Value::Float(-0.5)),
+                ],
+            }),
+        )],
+    });
+    let timestamp = gwp::types::Value::LocalDateTime(gwp::types::LocalDateTime {
+        date: gwp::types::Date {
+            year: 2024,
+            month: 1,
+            day: 15,
+        },
+        time: gwp::types::LocalTime {
+            hour: 10,
+            minute: 30,
+            second: 0,
+            nanosecond: 123_456_000,
+        },
+    });
+    let params = std::collections::HashMap::from([
+        ("p".to_string(), point.clone()),
+        ("t".to_string(), timestamp.clone()),
+    ]);
+    let mut cursor = session
+        .execute("RETURN $p AS p, $t AS t, $p.x AS x", params)
+        .await
+        .unwrap();
+    let rows = cursor.collect_rows().await.unwrap();
+    assert_eq!(
+        rows[0],
+        vec![point, timestamp, gwp::types::Value::Float(3.0)]
+    );
+    session.close().await.unwrap();
+}
+
+#[cfg(feature = "bolt")]
+#[tokio::test]
+async fn bolt_points_and_timestamps_round_trip() {
+    use boltr::types::{BoltLocalDateTime, BoltPoint2D, BoltPoint3D, BoltValue};
+    let (_http, bolt_addr) = spawn_server_with_bolt().await;
+    let mut session = boltr::client::BoltSession::connect(bolt_addr)
+        .await
+        .unwrap();
+    let wgs84 = BoltValue::Point2D(BoltPoint2D {
+        srid: 4326,
+        x: 4.9041,
+        y: 52.3676,
+    });
+    let cartesian_3d = BoltValue::Point3D(BoltPoint3D {
+        srid: 9157,
+        x: 0.1,
+        y: 0.2,
+        z: 0.3,
+    });
+    let timestamp = BoltValue::LocalDateTime(BoltLocalDateTime {
+        seconds: 1_705_314_600,
+        nanoseconds: 123_456_000,
+    });
+    let params = std::collections::HashMap::from([
+        ("p".to_string(), wgs84.clone()),
+        ("q".to_string(), cartesian_3d.clone()),
+        ("t".to_string(), timestamp.clone()),
+    ]);
+    let result = session
+        .run_with_params(
+            "RETURN $p AS p, $q AS q, $t AS t, $p.latitude AS lat",
+            params,
+            boltr::types::BoltDict::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.records[0],
+        vec![wgs84, cartesian_3d, timestamp, BoltValue::Float(52.3676)]
+    );
+    session.close().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// A query past its timeout: 504, and the engine stops it
+// ---------------------------------------------------------------------------
+
+const PAST_ONE_SECOND: &str = "FOR x IN range(1, 300000000) FILTER x % 7 = 99 RETURN count(x) AS c";
+
+#[tokio::test]
+async fn a_query_past_its_timeout_is_a_504() {
+    let base = spawn_server().await;
+    let started = std::time::Instant::now();
+    let resp = Client::new()
+        .post(format!("{base}/query"))
+        .json(&json!({"query": PAST_ONE_SECOND, "timeout_ms": 1000}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 504);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"], "timeout");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn a_transaction_statement_past_its_timeout_stops_and_frees_the_transaction() {
+    let base = spawn_server().await;
+    let client = Client::new();
+    let body: Value = client
+        .post(format!("{base}/tx/begin"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = body["session_id"].as_str().unwrap().to_string();
+
+    let resp = client
+        .post(format!("{base}/tx/query"))
+        .header("X-Session-Id", &session_id)
+        .json(&json!({"query": PAST_ONE_SECOND, "timeout_ms": 1000}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 504);
+
+    // The next statement waits for the session the timed-out one held: at once only if the engine stopped it.
+    let started = std::time::Instant::now();
+    let resp = client
+        .post(format!("{base}/tx/query"))
+        .header("X-Session-Id", &session_id)
+        .json(&json!({"query": "RETURN 1 AS one"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the timed-out statement stopped, took {:?}",
+        started.elapsed()
+    );
+}
+
+/// A transaction statement that waited for the session past its timeout does
+/// not run: its caller had a 504, so its write must not land in the
+/// transaction. It ran once the session was free, with a fresh deadline.
+#[tokio::test]
+async fn a_statement_that_waited_past_its_timeout_does_not_run() {
+    let base = spawn_server().await;
+    let client = Client::new();
+    let body: Value = client
+        .post(format!("{base}/tx/begin"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = body["session_id"].as_str().unwrap().to_string();
+    let statement = |query: &str, timeout_ms: u64| {
+        client
+            .post(format!("{base}/tx/query"))
+            .header("X-Session-Id", &session_id)
+            .json(&json!({"query": query, "timeout_ms": timeout_ms}))
+            .send()
+    };
+
+    // The slow statement holds the session for a second; the late one waits for it past its own 300 ms.
+    let late = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        statement("INSERT (:Late)", 300).await
+    };
+    let (slow, late) = tokio::join!(statement(PAST_ONE_SECOND, 1000), late);
+    assert_eq!(slow.unwrap().status(), 504);
+    assert_eq!(late.unwrap().status(), 504);
+
+    // By now the late statement has had the session, and done nothing with it.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let body: Value = statement("MATCH (n:Late) RETURN count(n) AS c", 5000)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["rows"][0][0], 0, "{body}");
+}
+
+/// A zoned datetime reaches a driver as its instant: Bolt 5 counts DateTime
+/// seconds in UTC, so 10:30+05:30 is 05:00 UTC. They used to be the local
+/// wall clock, which drivers showed as 16:00+05:30.
+#[cfg(feature = "bolt")]
+#[tokio::test]
+async fn bolt_sends_a_zoned_datetime_as_its_utc_instant() {
+    use boltr::types::{BoltDateTime, BoltDict, BoltValue};
+    let (_http, bolt_addr) = spawn_server_with_bolt().await;
+    let mut session = boltr::client::BoltSession::connect(bolt_addr)
+        .await
+        .unwrap();
+    let expected = BoltValue::DateTime(BoltDateTime {
+        seconds: 1_718_427_600,
+        nanoseconds: 0,
+        tz_offset_seconds: 19_800,
+    });
+    let gql = BoltDict::from([("language".to_string(), BoltValue::String("gql".into()))]);
+    for (statement, extra) in [
+        (
+            "RETURN datetime('2024-06-15T10:30:00+05:30')",
+            BoltDict::new(),
+        ),
+        ("RETURN ZONED_DATETIME('2024-06-15T10:30:00+05:30')", gql),
+    ] {
+        let result = session
+            .run_with_params(statement, std::collections::HashMap::new(), extra)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+        assert_eq!(result.records[0][0], expected, "{statement}");
+    }
+    session.close().await.unwrap();
+}
+
+/// A zoned datetime parameter (a Python aware datetime, a JS driver
+/// DateTime) arrives as one; it used to be dropped, so the statement failed
+/// with `Missing parameter: $v`. A zone grafeo cannot hold is a client error
+/// that names the parameter.
+#[cfg(feature = "bolt")]
+#[tokio::test]
+async fn bolt_takes_zoned_datetime_parameters() {
+    use boltr::types::{BoltDateTime, BoltDateTimeZoneId, BoltDict, BoltValue};
+    let (_http, bolt_addr) = spawn_server_with_bolt().await;
+    let mut session = boltr::client::BoltSession::connect(bolt_addr)
+        .await
+        .unwrap();
+    let aware = BoltValue::DateTime(BoltDateTime {
+        seconds: 1_718_427_600,
+        nanoseconds: 0,
+        tz_offset_seconds: 19_800,
+    });
+    let utc = BoltValue::DateTimeZoneId(BoltDateTimeZoneId {
+        seconds: 1_718_427_600,
+        nanoseconds: 0,
+        tz_id: "UTC".to_string(),
+    });
+    let params =
+        std::collections::HashMap::from([("v".to_string(), aware.clone()), ("u".to_string(), utc)]);
+    let result = session
+        .run_with_params(
+            "RETURN $v AS v, $v = datetime('2024-06-15T10:30:00+05:30') AS same, $u = $v AS instant",
+            params,
+            BoltDict::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.records[0],
+        vec![aware, BoltValue::Boolean(true), BoltValue::Boolean(true)]
+    );
+
+    let amsterdam = std::collections::HashMap::from([(
+        "v".to_string(),
+        BoltValue::DateTimeZoneId(BoltDateTimeZoneId {
+            seconds: 1_718_427_600,
+            nanoseconds: 0,
+            tz_id: "Europe/Amsterdam".to_string(),
+        }),
+    )]);
+    match session
+        .run_with_params("RETURN $v AS v", amsterdam, BoltDict::new())
+        .await
+    {
+        Err(boltr::BoltError::Query { code, message }) => {
+            assert_eq!(code, "Neo.ClientError.Request.Invalid");
+            assert!(
+                message.contains("$v") && message.contains("Europe/Amsterdam"),
+                "{message}"
+            );
+        }
+        other => panic!("expected a client error, got {other:?}"),
+    }
+}
+
+/// `--query-timeout` holds on Bolt: a statement past it fails with
+/// `TransactionTimedOut` (it used to run to completion), and the engine
+/// stops it, so the session answers again right after RESET.
+#[cfg(feature = "bolt")]
+#[tokio::test]
+async fn bolt_enforces_the_query_timeout() {
+    let config = grafeo_service::ServiceConfig {
+        data_dir: None,
+        read_only: false,
+        allow_external_access: false,
+        session_ttl: 300,
+        query_timeout: 1,
+        rate_limit: 0,
+        rate_limit_window: 60,
+        #[cfg(feature = "auth")]
+        auth_token: None,
+        #[cfg(feature = "auth")]
+        auth_user: None,
+        #[cfg(feature = "auth")]
+        auth_password: None,
+        #[cfg(feature = "auth")]
+        token_store_path: None,
+        #[cfg(feature = "replication")]
+        replication_mode: grafeo_service::replication::ReplicationMode::Standalone,
+        backup_dir: None,
+        backup_retention: None,
+        audit: None,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    drop(listener);
+    let backend = grafeo_boltr::GrafeoBackend::new(grafeo_service::ServiceState::new(&config))
+        .with_advertise_addr(addr);
+    tokio::spawn(async move {
+        grafeo_boltr::serve(backend, addr, grafeo_boltr::BoltrOptions::default())
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let mut session = boltr::client::BoltSession::connect(addr).await.unwrap();
+    let started = std::time::Instant::now();
+    // 100 million rows: minutes in a debug build without the timeout.
+    let slow = "UNWIND range(1, 10000) AS a UNWIND range(1, 10000) AS b \
+                WITH a, b WHERE (a * b) % 7 = 99 RETURN count(*)";
+    match session.run(slow).await {
+        Err(boltr::BoltError::Query { code, .. }) => {
+            assert_eq!(code, "Neo.ClientError.Transaction.TransactionTimedOut");
+        }
+        other => panic!("expected a timeout, got {other:?}"),
+    }
+    session.reset().await.unwrap();
+    let result = session.run("RETURN 1 AS one").await.unwrap();
+    assert_eq!(result.records[0][0], boltr::types::BoltValue::Integer(1));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(15),
+        "the statement kept running: {elapsed:?}"
     );
     session.close().await.unwrap();
 }

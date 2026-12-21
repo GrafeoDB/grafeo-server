@@ -198,21 +198,25 @@ async fn same_origin_and_non_browser_requests_pass() {
 }
 
 #[tokio::test]
-async fn studio_behind_a_host_rewriting_proxy_passes_on_fetch_metadata() {
-    // A proxy may rewrite Host, so Origin no longer matches it; the browser's
-    // Sec-Fetch-Site still says same-origin.
+async fn studio_behind_a_host_rewriting_proxy_writes_when_its_public_name_is_trusted() {
+    // A proxy may rewrite Host to a trusted name (here loopback), so Origin
+    // no longer matches it; the browser's Sec-Fetch-Site still says
+    // same-origin. A DNS-rebinding page sends the same, under its own name
+    // in Origin, so that name must be trusted too.
+    let behind_proxy = [
+        ("origin", "https://graph.example.org"),
+        ("sec-fetch-site", "same-origin"),
+    ];
     let base = spawn_default().await;
-    let (status, body) = send(
-        &base,
-        Method::POST,
-        "/query",
-        &[
-            ("origin", "https://graph.example.org"),
-            ("sec-fetch-site", "same-origin"),
-        ],
-    )
-    .await;
-    assert!(!is_cross_site_refusal(status, &body), "{status} {body}");
+    let (status, body) = send(&base, Method::POST, "/query", &behind_proxy).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "untrusted_host", "{body}");
+
+    let state = grafeo_server::AppState::new_in_memory(300)
+        .with_trusted_hosts(vec!["graph.example.org".into()], "http");
+    let base = serve(state).await;
+    let (status, body) = send(&base, Method::POST, "/query", &behind_proxy).await;
+    assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
 }
 
 #[tokio::test]
@@ -407,7 +411,8 @@ async fn triple_count(base: &str) -> Value {
         .unwrap();
     assert!(resp.status().is_success());
     let body: Value = resp.json().await.unwrap();
-    body["rows"][0][0].clone()
+    // The count is a typed literal, in the `$term` tag.
+    body["rows"][0][0]["$term"]["value"].clone()
 }
 
 #[cfg(feature = "sparql")]
@@ -429,7 +434,7 @@ async fn a_sparql_update_over_get_changes_nothing() {
     }
     assert_eq!(
         triple_count(&base).await,
-        serde_json::json!(0),
+        serde_json::json!("0"),
         "nothing was written"
     );
 
@@ -680,6 +685,65 @@ async fn a_trusted_host_name_and_a_server_with_credentials_are_unaffected() {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
     }
+}
+
+/// Sends `request` (raw HTTP/1.0, which may leave `Host` out) and returns the
+/// status line.
+async fn raw_status_line(base: &str, request: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(base.trim_start_matches("http://"))
+        .await
+        .unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response.lines().next().unwrap_or_default().to_string()
+}
+
+#[tokio::test]
+async fn a_server_without_credentials_refuses_a_request_that_names_no_host() {
+    // HTTP/1.0 allows a request without `Host`; no browser sends one, and its
+    // name can't be checked, so the gate fails closed. The probes still answer.
+    let base = spawn_default().await;
+    let line = raw_status_line(&base, "GET /db HTTP/1.0\r\n\r\n").await;
+    assert!(line.contains(" 403 "), "{line}");
+    let line = raw_status_line(&base, "GET /health HTTP/1.0\r\n\r\n").await;
+    assert!(line.contains(" 200 "), "{line}");
+}
+
+/// The Studio is merged outside the API router (`main.rs`), behind the same
+/// cross-site layer: a server without credentials serves its pages only on
+/// trusted names too.
+#[cfg(feature = "studio")]
+#[tokio::test]
+async fn a_server_without_credentials_serves_the_studio_only_on_trusted_names() {
+    let state = grafeo_server::AppState::new_in_memory(300);
+    let studio = grafeo_http::middleware::cross_site::wrap_with_cross_site(
+        grafeo_studio::router(),
+        state.clone(),
+    );
+    let app = studio.merge(grafeo_server::router(state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let base = format!("http://{addr}");
+    let port = addr.port();
+    for path in ["/", "/studio/", "/studio/assets/index.js"] {
+        let (status, body) = get_with_host(&base, path, &format!("rebound.example:{port}")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+        assert_eq!(body["error"], "untrusted_host", "{path}: {body}");
+        let (status, _) = get_with_host(&base, path, &format!("localhost:{port}")).await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let line = raw_status_line(&base, "GET /studio/ HTTP/1.0\r\n\r\n").await;
+    assert!(line.contains(" 403 "), "{line}");
 }
 
 // ---------------------------------------------------------------------------

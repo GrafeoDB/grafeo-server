@@ -8,7 +8,7 @@ import type { QueryResponse } from "../types/api";
  *
  * - a node is `{_id, _labels, ...properties}`;
  * - an edge is `{_id, _type, _source, _target, ...properties}`;
- * - a path is `{nodes: [...], edges: [...]}`, and a list or a map may hold any of these.
+ * - a path is `{"$path": {nodes: [...], edges: [...]}}`, and a list or a map may hold any of these.
  *
  * Row cells that are a node or an edge are replaced by the same object the
  * graph gets, so the table draws them as a node or an edge.
@@ -28,8 +28,8 @@ export function toQueryResult(response: QueryResponse): QueryResult {
       const edge = toEdge(value);
       if (!edges.has(edge.id)) edges.set(edge.id, edge);
     } else if (isPathCell(value)) {
-      visit(value.nodes, depth + 1);
-      visit(value.edges, depth + 1);
+      visit(value.$path.nodes, depth + 1);
+      visit(value.$path.edges, depth + 1);
     } else if (isObject(value)) {
       for (const item of Object.values(value)) visit(item, depth + 1);
     }
@@ -51,6 +51,10 @@ export function toQueryResult(response: QueryResponse): QueryResult {
     // An edge is drawn only between nodes the result holds.
     edges: [...edges.values()].filter((e) => nodes.has(e.source) && nodes.has(e.target)),
     timeMs: response.execution_time_ms,
+    // The results panel shows them above the rows; an older server sends none
+    warnings: response.warnings ?? [],
+    // A write without rows says in the graph area what it changed
+    counters: response.counters,
   };
 }
 
@@ -78,8 +82,9 @@ function isEdgeCell(value: unknown): value is Cell {
   return isObject(value) && "_id" in value && "_source" in value && "_target" in value;
 }
 
-function isPathCell(value: unknown): value is { nodes: unknown; edges: unknown } {
-  return isObject(value) && Array.isArray(value.nodes) && Array.isArray(value.edges);
+function isPathCell(value: unknown): value is { $path: { nodes: unknown; edges: unknown } } {
+  const path = isObject(value) ? value.$path : undefined;
+  return isObject(path) && Array.isArray(path.nodes) && Array.isArray(path.edges);
 }
 
 function nodeId(cell: Cell): string {

@@ -31,6 +31,7 @@ pub mod session;
 pub mod stream;
 #[cfg(feature = "sync")]
 pub mod sync;
+pub mod tagged;
 #[cfg(feature = "auth")]
 pub mod token_service;
 #[cfg(feature = "auth")]
@@ -134,15 +135,16 @@ impl ServiceState {
     /// store when one is configured (a corrupt `tokens.json` is a start-up
     /// error, not a panic).
     pub fn try_new(config: &ServiceConfig) -> Result<Self, error::ServiceError> {
-        #[allow(unused_mut)]
-        let mut databases = DatabaseManager::try_new(config.data_dir.as_deref(), config.read_only)?;
-
-        // Enable CDC on all databases when running as a replication primary,
+        // A replication primary opens every database with change capture on,
         // so that mutations produce change events for replicas to consume.
         #[cfg(feature = "replication")]
-        if config.replication_mode.is_primary() {
-            databases.set_cdc_enabled(true);
-        }
+        let databases = if config.replication_mode.is_primary() {
+            DatabaseManager::try_new_with_cdc(config.data_dir.as_deref(), config.read_only)?
+        } else {
+            DatabaseManager::try_new(config.data_dir.as_deref(), config.read_only)?
+        };
+        #[cfg(not(feature = "replication"))]
+        let databases = DatabaseManager::try_new(config.data_dir.as_deref(), config.read_only)?;
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -226,9 +228,23 @@ impl ServiceState {
 
     /// Creates an in-memory service state (for tests and ephemeral use).
     pub fn new_in_memory(session_ttl: u64) -> Self {
+        Self::in_memory(DatabaseManager::new(None, false), session_ttl)
+    }
+
+    /// As [`new_in_memory`](Self::new_in_memory), with every database
+    /// capturing changes from its open on, as a replication primary opens
+    /// them (for tests).
+    #[cfg(feature = "cdc")]
+    pub fn new_in_memory_with_cdc(session_ttl: u64) -> Self {
+        let databases =
+            DatabaseManager::try_new_with_cdc(None, false).unwrap_or_else(|e| panic!("{e}"));
+        Self::in_memory(databases, session_ttl)
+    }
+
+    fn in_memory(databases: DatabaseManager, session_ttl: u64) -> Self {
         Self {
             inner: Arc::new(Inner {
-                databases: DatabaseManager::new(None, false),
+                databases,
                 sessions: SessionRegistry::new(),
                 metrics: Metrics::new(),
                 rate_limiter: RateLimiter::new(0, Duration::from_secs(60)),
@@ -619,15 +635,17 @@ impl ServiceState {
 
     // --- Convenience: effective timeout ---
 
-    /// Computes the effective timeout for a query, considering per-request
-    /// override and global default.
+    /// The timeout a query runs under: a request's `timeout_ms` may shorten
+    /// the server's `--query-timeout`, never lengthen or lift it, so the
+    /// operator's limit holds for every client. Absent or 0 is the server's
+    /// limit; on a server with no limit the request's value applies.
     pub fn effective_timeout(&self, req_timeout_ms: Option<u64>) -> Option<Duration> {
+        let global = Some(self.query_timeout()).filter(|g| !g.is_zero());
         match req_timeout_ms {
-            Some(0) => None,
-            Some(ms) => Some(Duration::from_millis(ms)),
-            None => {
-                let global = self.query_timeout();
-                if global.is_zero() { None } else { Some(global) }
+            None | Some(0) => global,
+            Some(ms) => {
+                let requested = Duration::from_millis(ms);
+                Some(global.map_or(requested, |g| g.min(requested)))
             }
         }
     }
@@ -636,6 +654,57 @@ impl ServiceState {
 /// Resolve a database name from an optional request field.
 pub fn resolve_db_name(database: Option<&str>) -> &str {
     database.unwrap_or("default")
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    fn server_with_query_timeout(seconds: u64) -> ServiceState {
+        ServiceState::new(&ServiceConfig {
+            data_dir: None,
+            read_only: false,
+            allow_external_access: false,
+            session_ttl: 300,
+            query_timeout: seconds,
+            rate_limit: 0,
+            rate_limit_window: 60,
+            #[cfg(feature = "auth")]
+            auth_token: None,
+            #[cfg(feature = "auth")]
+            auth_user: None,
+            #[cfg(feature = "auth")]
+            auth_password: None,
+            #[cfg(feature = "auth")]
+            token_store_path: None,
+            #[cfg(feature = "replication")]
+            replication_mode: replication::ReplicationMode::Standalone,
+            backup_dir: None,
+            backup_retention: None,
+            audit: None,
+        })
+    }
+
+    #[test]
+    fn a_request_may_shorten_the_server_timeout_but_not_lengthen_or_lift_it() {
+        let server = server_with_query_timeout(30);
+        let secs = |s| Some(Duration::from_secs(s));
+        assert_eq!(server.effective_timeout(None), secs(30));
+        assert_eq!(server.effective_timeout(Some(0)), secs(30));
+        assert_eq!(server.effective_timeout(Some(1_000)), secs(1));
+        assert_eq!(server.effective_timeout(Some(60_000)), secs(30));
+    }
+
+    #[test]
+    fn on_a_server_without_a_timeout_the_request_sets_it() {
+        let server = server_with_query_timeout(0);
+        assert_eq!(server.effective_timeout(None), None);
+        assert_eq!(server.effective_timeout(Some(0)), None);
+        assert_eq!(
+            server.effective_timeout(Some(5_000)),
+            Some(Duration::from_secs(5))
+        );
+    }
 }
 
 #[cfg(all(test, feature = "auth"))]

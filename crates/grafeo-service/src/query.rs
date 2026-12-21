@@ -6,7 +6,7 @@
 //! handling, and metrics recording across all protocols.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use grafeo_engine::auth::Identity;
 use grafeo_engine::database::QueryResult;
@@ -72,9 +72,12 @@ impl QueryService {
         let stmt = statement.to_owned();
         let audit_db = db_name.to_owned();
 
+        let deadline = timeout.map(|t| Instant::now() + t);
         let result = run_with_timeout(timeout, move || {
             let db = entry.db();
-            let session = remote_session(&db, identity, policy);
+            let mut session = remote_session(&db, identity, policy);
+            // The engine stops the query at the caller's deadline; without it, a query the caller gave up on runs on.
+            session.set_query_timeout(time_left(deadline)?);
             let r = dispatch_query(&session, &stmt, lang, params.as_ref());
             if let (Some(audit), Ok(qr)) = (&audit, &r)
                 && qr.counters.contains_updates()
@@ -147,9 +150,12 @@ impl QueryService {
         caller_token_id: Option<&str>,
         audit: Option<AuditRef>,
     ) -> Result<QueryResult, ServiceError> {
+        // Looked up without its lock: a statement still running holds it, and
+        // the wait belongs off the async runtime, inside the timeout.
         let session_arc = sessions
-            .get(session_id, ttl_secs, caller_token_id)
+            .lookup(session_id)
             .ok_or(ServiceError::SessionNotFound)?;
+        let caller = caller_token_id.map(str::to_owned);
 
         let lang = determine_language(language)?;
         let stmt = statement.to_owned();
@@ -162,9 +168,23 @@ impl QueryService {
             .as_ref()
             .is_some_and(|a| a.logger.data_changes_enabled());
 
+        let deadline = timeout.map(|t| Instant::now() + t);
         let result = run_with_timeout(timeout, move || {
             let mut session = session_arc.lock();
+            if !session.admit(ttl_secs, caller.as_deref()) {
+                return Err(ServiceError::SessionNotFound);
+            }
+            if session.rolled_back {
+                return Err(ServiceError::TransactionRolledBack);
+            }
+            // The time spent waiting for the session counts: a statement that got it too late does not run.
+            session
+                .engine_session
+                .set_query_timeout(time_left(deadline)?);
             let r = dispatch_query(&session.engine_session, &stmt, lang, params.as_ref());
+            if crate::session::roll_back_after_conflict(&mut session.engine_session, &r) {
+                session.rolled_back = true;
+            }
             if collect
                 && let Ok(qr) = &r
                 && qr.counters.contains_updates()
@@ -258,6 +278,9 @@ impl QueryService {
 
         let result = tokio::task::spawn_blocking(move || {
             let mut session = session_arc.lock();
+            if session.rolled_back {
+                return Err(ServiceError::TransactionRolledBack);
+            }
             session
                 .engine_session
                 .commit()
@@ -317,6 +340,9 @@ impl QueryService {
 
         let result = tokio::task::spawn_blocking(move || {
             let mut session = session_arc.lock();
+            if session.rolled_back {
+                return Ok(());
+            }
             session
                 .engine_session
                 .rollback()
@@ -391,6 +417,7 @@ impl QueryService {
         });
         let audit_db = db_name.to_owned();
 
+        let deadline = timeout.map(|t| Instant::now() + t);
         let results = run_with_timeout(timeout, move || {
             let db = entry.db();
             let mut session = remote_session(&db, identity, policy);
@@ -401,7 +428,12 @@ impl QueryService {
             let mut results: Vec<QueryResult> = Vec::with_capacity(queries.len());
 
             for (idx, (item, lang)) in queries.iter().zip(batch_languages).enumerate() {
-                match dispatch_query(&session, &item.statement, lang, item.params.as_ref()) {
+                // Each statement gets what is left of the batch's timeout, so the engine stops at its deadline.
+                let result = time_left(deadline).and_then(|left| {
+                    session.set_query_timeout(left);
+                    dispatch_query(&session, &item.statement, lang, item.params.as_ref())
+                });
+                match result {
                     Ok(qr) => results.push(qr),
                     Err(e) => {
                         let _ = session.rollback();
@@ -412,11 +444,15 @@ impl QueryService {
                 }
             }
 
+            // Past the deadline the caller has its timeout answer, so the batch must not commit.
+            if let Err(e) = time_left(deadline) {
+                let _ = session.rollback();
+                return Err(e);
+            }
             session.commit().map_err(ServiceError::from_engine)?;
 
             // Audit the writes inside the blocking task, after the commit: a
-            // batch that commits after the caller's timeout is still logged,
-            // and a rolled-back one never is.
+            // rolled-back batch is never logged.
             if let (Some(audit), Some(statements)) = (&audit, &audit_statements) {
                 for (idx, qr) in results.iter().enumerate() {
                     if qr.counters.contains_updates() {
@@ -489,7 +525,9 @@ fn dispatch_query(
 
         // Cypher
         #[cfg(feature = "cypher")]
-        (Language::Cypher, _) => session.execute_cypher(statement),
+        (Language::Cypher, Some(p)) => session.execute_cypher_with_params(statement, p.clone()),
+        #[cfg(feature = "cypher")]
+        (Language::Cypher, None) => session.execute_cypher(statement),
         #[cfg(not(feature = "cypher"))]
         (Language::Cypher, _) => {
             return Err(ServiceError::BadRequest(
@@ -523,7 +561,9 @@ fn dispatch_query(
 
         // SPARQL
         #[cfg(feature = "sparql")]
-        (Language::Sparql, _) => session.execute_sparql(statement),
+        (Language::Sparql, Some(p)) => session.execute_sparql_with_params(statement, p.clone()),
+        #[cfg(feature = "sparql")]
+        (Language::Sparql, None) => session.execute_sparql(statement),
         #[cfg(not(feature = "sparql"))]
         (Language::Sparql, _) => {
             return Err(ServiceError::BadRequest(
@@ -557,6 +597,16 @@ fn dispatch_query(
 // ---------------------------------------------------------------------------
 // Timeout + spawn_blocking
 // ---------------------------------------------------------------------------
+
+/// What is left before `deadline`, as the engine's query timeout (`None`: no
+/// deadline). Past it the caller has had its timeout answer, so a statement
+/// that waited that long for a thread or its session is refused before it starts.
+pub fn time_left(deadline: Option<Instant>) -> Result<Option<Duration>, ServiceError> {
+    match deadline.map(|d| d.saturating_duration_since(Instant::now())) {
+        Some(left) if left.is_zero() => Err(ServiceError::Timeout),
+        left => Ok(left),
+    }
+}
 
 /// Run a blocking operation with optional timeout.
 ///
@@ -872,6 +922,78 @@ mod tests {
         assert!(matches!(err, ServiceError::SessionNotFound));
     }
 
+    /// A write conflict rolls the whole transaction back: the writes before
+    /// it are gone, a later statement is refused, and a rollback ends it.
+    #[tokio::test]
+    async fn a_write_conflict_rolls_the_transaction_back() {
+        let s = state();
+        let execute = async |query: &str| {
+            QueryService::execute(
+                s.databases(),
+                s.metrics(),
+                "default",
+                query,
+                None,
+                None,
+                None,
+                RemotePolicy::default(),
+                None,
+            )
+            .await
+        };
+        let begin = async || {
+            QueryService::begin_tx(
+                s.databases(),
+                s.sessions(),
+                "default",
+                RemotePolicy::default(),
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+        };
+        let run = async |id: &str, query: &str| {
+            QueryService::tx_execute(
+                s.sessions(),
+                s.metrics(),
+                id,
+                300,
+                query,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+        };
+        execute("INSERT (:Acct {id: 1})").await.unwrap();
+        let tx = begin().await;
+        let writer = begin().await;
+        run(&tx, "INSERT (:Marker)").await.unwrap();
+        run(&writer, "MATCH (n:Acct) SET n.v = 1").await.unwrap();
+
+        let conflict = run(&tx, "MATCH (n:Acct) SET n.v = 2").await;
+        assert!(
+            matches!(conflict, Err(ServiceError::TransactionConflict(_))),
+            "{conflict:?}"
+        );
+        let refused = run(&tx, "INSERT (:Marker)").await;
+        assert!(
+            matches!(refused, Err(ServiceError::TransactionRolledBack)),
+            "{refused:?}"
+        );
+        QueryService::rollback(s.sessions(), &tx, 300, None)
+            .await
+            .unwrap();
+        assert!(!s.sessions().exists(&tx));
+        QueryService::commit(s.sessions(), &writer, 300, None)
+            .await
+            .unwrap();
+        let markers = execute("MATCH (n:Marker) RETURN count(n)").await.unwrap();
+        assert_eq!(markers.rows()[0][0], grafeo_common::Value::Int64(0));
+    }
+
     #[tokio::test]
     async fn tx_execute_session_not_found() {
         let s = state();
@@ -1118,6 +1240,34 @@ mod tests {
         assert!(matches!(err, ServiceError::BadRequest(_)));
     }
 
+    /// Cypher and SPARQL bind their parameters like GQL does; both used to
+    /// drop them (`Missing parameter: $x`, an unbound SPARQL variable).
+    #[tokio::test]
+    async fn dispatch_binds_parameters_in_every_language() {
+        let s = state();
+        let entry = s.databases().get("default").unwrap();
+        let session = entry.db().session();
+        let params = HashMap::from([("x".to_string(), grafeo_common::Value::Int64(41))]);
+        let cases = [
+            ("gql", "RETURN $x AS x", true),
+            ("cypher", "RETURN $x AS x", cfg!(feature = "cypher")),
+            (
+                "sparql",
+                "SELECT ?x WHERE { BIND($x AS ?x) }",
+                cfg!(feature = "sparql"),
+            ),
+        ];
+        for (language, statement, _) in cases.into_iter().filter(|case| case.2) {
+            let qr = QueryService::dispatch(&session, statement, Some(language), Some(&params))
+                .unwrap_or_else(|e| panic!("{language}: {e}"));
+            let value = match &qr.rows()[0][0] {
+                grafeo_common::Value::RdfTerm(term) => term.export_value(),
+                other => other.clone(),
+            };
+            assert_eq!(value, grafeo_common::Value::Int64(41), "{language}");
+        }
+    }
+
     // -----------------------------------------------------------------------
     // get_session
     // -----------------------------------------------------------------------
@@ -1177,6 +1327,17 @@ mod tests {
     // -----------------------------------------------------------------------
     // run_with_timeout
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_passed_deadline_leaves_no_time() {
+        assert!(matches!(time_left(None), Ok(None)));
+        let left = time_left(Some(Instant::now() + Duration::from_secs(60))).unwrap();
+        assert!(left.is_some_and(|l| l > Duration::from_secs(50)));
+        assert!(matches!(
+            time_left(Some(Instant::now())),
+            Err(ServiceError::Timeout)
+        ));
+    }
 
     #[tokio::test]
     async fn run_with_timeout_no_timeout() {

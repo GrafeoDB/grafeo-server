@@ -22,8 +22,9 @@ use uuid::Uuid;
 use grafeo_service::ServiceState;
 use grafeo_service::admin::AdminService;
 use grafeo_service::error::ServiceError;
-use grafeo_service::query::QueryService;
+use grafeo_service::query::{QueryService, run_with_timeout, time_left};
 use grafeo_service::search::SearchService;
+use grafeo_service::session::roll_back_after_conflict;
 
 use crate::encode::{convert_params, grafeo_to_gwp};
 
@@ -44,6 +45,9 @@ struct GrafeoSession {
     database: String,
     /// Query language override (e.g. "cypher"). When `None`, defaults to GQL.
     language: Option<String>,
+    /// Set when a statement conflicted and the transaction was rolled back:
+    /// its statements and its commit are refused until it ends.
+    rolled_back: bool,
     /// Identity from authentication, used when creating new sessions on database switch.
     #[cfg(feature = "auth")]
     identity: Option<grafeo_engine::auth::Identity>,
@@ -130,10 +134,16 @@ impl GrafeoBackend {
             .get_available(name)
             .map_err(|e| GqlError::Session(e.to_string()))?;
         let policy = self.state.remote_policy();
+        let timeout = self.state.effective_timeout(None);
         #[cfg(not(feature = "auth"))]
         let identity = None;
         tokio::task::spawn_blocking(move || {
-            grafeo_service::remote::remote_session(&entry.db(), identity, policy)
+            let mut session = grafeo_service::remote::remote_session(&entry.db(), identity, policy);
+            // The engine stops a statement at the timeout too, so one the caller
+            // gave up on does not hold the session, or write into its transaction;
+            // `--query-timeout 0` lifts the engine's own default as well.
+            session.set_query_timeout(timeout);
+            session
         })
         .await
         .map_err(GqlError::backend)
@@ -420,6 +430,7 @@ impl GqlBackend for GrafeoBackend {
                 engine_session,
                 database: DEFAULT_DATABASE.to_owned(),
                 language: None,
+                rolled_back: false,
                 #[cfg(feature = "auth")]
                 identity,
                 #[cfg(feature = "auth")]
@@ -528,9 +539,18 @@ impl GqlBackend for GrafeoBackend {
         let audit_session = session_arc.clone();
         let params = convert_params(parameters);
 
-        let result = tokio::task::spawn_blocking(move || {
-            let session = session_arc.lock();
-            if let Some(ref lang) = session.language {
+        let timeout = self.state.effective_timeout(None);
+        let deadline = timeout.map(|t| std::time::Instant::now() + t);
+        let result = run_with_timeout(timeout, move || {
+            let mut session = session_arc.lock();
+            if session.rolled_back {
+                return Err(ServiceError::TransactionRolledBack);
+            }
+            // The time spent waiting for the session counts: a statement that got it too late does not run.
+            session
+                .engine_session
+                .set_query_timeout(time_left(deadline)?);
+            let result = if let Some(ref lang) = session.language {
                 // Language override set via Configure, route through dispatch
                 let params_opt = if params.is_empty() {
                     None
@@ -553,10 +573,13 @@ impl GqlBackend for GrafeoBackend {
                     .engine_session
                     .execute_with_params(&statement, params)
                     .map_err(ServiceError::from_engine)
+            };
+            if roll_back_after_conflict(&mut session.engine_session, &result) {
+                session.rolled_back = true;
             }
+            result
         })
         .await
-        .map_err(GqlError::backend)?
         .map_err(|e| {
             gql_error(e, |message| {
                 GqlError::status(status::INVALID_SYNTAX, message)
@@ -609,11 +632,14 @@ impl GqlBackend for GrafeoBackend {
 
         tokio::task::spawn_blocking(move || {
             let mut s = session_arc.lock();
-            s.engine_session.commit()
+            if std::mem::take(&mut s.rolled_back) {
+                return Err(ServiceError::TransactionRolledBack);
+            }
+            s.engine_session.commit().map_err(ServiceError::from_engine)
         })
         .await
         .map_err(GqlError::backend)?
-        .map_err(|e| gql_error(ServiceError::from_engine(e), GqlError::Transaction))
+        .map_err(|e| gql_error(e, GqlError::Transaction))
     }
 
     async fn rollback(
@@ -625,6 +651,9 @@ impl GqlBackend for GrafeoBackend {
 
         tokio::task::spawn_blocking(move || {
             let mut s = session_arc.lock();
+            if std::mem::take(&mut s.rolled_back) {
+                return Ok(());
+            }
             s.engine_session.rollback()
         })
         .await
@@ -1085,7 +1114,7 @@ impl GqlBackend for GrafeoBackend {
 
         let hits = SearchService::vector_search(self.state.databases(), &req.graph, service_req)
             .await
-            .map_err(|e| GqlError::Session(e.to_string()))?;
+            .map_err(search_error)?;
 
         Ok(hits
             .into_iter()
@@ -1113,7 +1142,7 @@ impl GqlBackend for GrafeoBackend {
 
         let hits = SearchService::text_search(self.state.databases(), &req.graph, service_req)
             .await
-            .map_err(|e| GqlError::Session(e.to_string()))?;
+            .map_err(search_error)?;
 
         Ok(hits
             .into_iter()
@@ -1144,7 +1173,7 @@ impl GqlBackend for GrafeoBackend {
 
         let hits = SearchService::hybrid_search(self.state.databases(), &req.graph, service_req)
             .await
-            .map_err(|e| GqlError::Session(e.to_string()))?;
+            .map_err(search_error)?;
 
         Ok(hits
             .into_iter()
@@ -1363,16 +1392,43 @@ fn refuse_database_options(config: &CreateGraphConfig) -> Result<(), GqlError> {
 /// Maps a service error to a GWP error: a conflict with a concurrent
 /// transaction is GQLSTATUS 40001 (serialization failure), which clients
 /// retry; a refused one is 42501 (insufficient privilege), not a mistake in
-/// the statement; anything else gets `other`, with the message (42001 for a
-/// statement, a transaction error for a commit).
+/// the statement; an unavailable database is 08I01 (gRPC `UNAVAILABLE`), a
+/// timeout 25I03 (gRPC `DEADLINE_EXCEEDED`), and a statement or commit in a
+/// transaction rolled back after a conflict 25I02 (transaction in a failed
+/// state, gRPC `FAILED_PRECONDITION`); anything else gets `other`, with
+/// the message (42001 for a statement, a transaction error for a commit).
 fn gql_error(error: ServiceError, other: impl FnOnce(String) -> GqlError) -> GqlError {
     match error {
         ServiceError::TransactionConflict(message) => {
             GqlError::status(SERIALIZATION_FAILURE, message)
         }
         ServiceError::Forbidden(message) => GqlError::status(INSUFFICIENT_PRIVILEGE, message),
+        ServiceError::Unavailable(message) => {
+            GqlError::status(status::DATABASE_UNAVAILABLE, message)
+        }
+        ServiceError::Timeout => GqlError::status(status::TRANSACTION_TIMEOUT, error.to_string()),
+        ServiceError::TransactionRolledBack => {
+            GqlError::status(status::TRANSACTION_FAILED_STATE, error.to_string())
+        }
         error => other(error.to_string()),
     }
+}
+
+/// Maps a search error to the gRPC status of its kind, as `/search/*` answers
+/// with the HTTP status of its kind: a database being restored is
+/// `UNAVAILABLE` (a 503), a bad request `INVALID_ARGUMENT` (a 400), an
+/// internal error `INTERNAL` (a 500).
+fn search_error(error: ServiceError) -> GqlError {
+    let message = error.to_string();
+    GqlError::Grpc(match error {
+        ServiceError::BadRequest(_) => tonic::Status::invalid_argument(message),
+        ServiceError::NotFound(_) => tonic::Status::not_found(message),
+        ServiceError::Forbidden(_) => tonic::Status::permission_denied(message),
+        ServiceError::Timeout => tonic::Status::deadline_exceeded(message),
+        ServiceError::Unavailable(_) => tonic::Status::unavailable(message),
+        ServiceError::TransactionConflict(_) => tonic::Status::aborted(message),
+        _ => tonic::Status::internal(message),
+    })
 }
 
 #[cfg(test)]
@@ -1407,6 +1463,42 @@ mod tests {
             }
         }
         frames
+    }
+
+    /// A timeout and an unavailable database have their own GQLSTATUS, and
+    /// the gRPC code of its class, whether a statement or a commit fails with
+    /// them (each passes its own fallback).
+    #[test]
+    fn a_timeout_and_an_unavailable_database_have_their_own_codes() {
+        let cases = || {
+            [
+                (
+                    ServiceError::Timeout,
+                    "25I03",
+                    tonic::Code::DeadlineExceeded,
+                ),
+                (
+                    ServiceError::Unavailable("database 'default' is closed".into()),
+                    "08I01",
+                    tonic::Code::Unavailable,
+                ),
+            ]
+        };
+        let statement = |message: String| GqlError::status(status::INVALID_SYNTAX, message);
+        for (fallback, name) in [
+            (&statement as &dyn Fn(String) -> GqlError, "statement"),
+            (&GqlError::Transaction, "commit"),
+        ] {
+            for (error, code, grpc) in cases() {
+                let error = gql_error(error, fallback);
+                assert_eq!(
+                    error.gql_status().map(|s| s.code.as_str()),
+                    Some(code),
+                    "{name}"
+                );
+                assert_eq!(error.to_grpc_status().code(), grpc, "{name}");
+            }
+        }
     }
 
     #[tokio::test]

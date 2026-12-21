@@ -1,8 +1,22 @@
-import { defineConfig } from "vite";
+import { fileURLToPath } from "node:url";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
+import { thirdPartyNotices } from "./scripts/third-party.ts";
+
+/** Writes licenses/THIRD-PARTY.txt into the build, served beside the font licences. */
+function thirdParty(): Plugin {
+  return {
+    name: "third-party-notices",
+    apply: "build",
+    generateBundle() {
+      const root = fileURLToPath(new URL(".", import.meta.url));
+      this.emitFile({ type: "asset", fileName: "licenses/THIRD-PARTY.txt", source: thirdPartyNotices(root) });
+    },
+  };
+}
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), thirdParty()],
   base: "/studio/",
   server: {
     port: 5173,

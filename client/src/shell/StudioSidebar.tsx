@@ -5,31 +5,33 @@ import { useServer } from "../context/ServerContext";
 import { useWorkbench } from "../context/WorkbenchContext";
 import { fmt, formatTimeAgo, formatUptime } from "./format";
 
-/** Queries to start from; the names are the button names. */
-const EXAMPLES: { name: string; query: string; language?: LanguageId }[] = [
-  { name: "All nodes", query: "MATCH (n) RETURN n LIMIT 25", language: "gql" },
-  { name: "All relationships", query: "MATCH (a)-[r]->(b) RETURN a, r, b LIMIT 25", language: "gql" },
-  { name: "Count nodes", query: "MATCH (n) RETURN count(n) AS nodes", language: "gql" },
-  { name: "Node labels", query: "MATCH (n) RETURN DISTINCT labels(n) AS labels", language: "gql" },
+/** Queries to start from, in each language they have; the names are the button names. */
+type Example = { name: string; query: Partial<Record<LanguageId, string>> };
+
+/** GQL's form, which reads the same in Cypher. */
+const both = (query: string) => ({ gql: query, cypher: query });
+
+const EXAMPLES: Example[] = [
+  { name: "All nodes", query: both("MATCH (n) RETURN n LIMIT 25") },
+  { name: "All relationships", query: both("MATCH (a)-[r]->(b) RETURN a, r, b LIMIT 25") },
+  { name: "Count nodes", query: both("MATCH (n) RETURN count(n) AS nodes") },
+  { name: "Node labels", query: both("MATCH (n) RETURN DISTINCT labels(n) AS labels") },
   {
     name: "Insert two people",
-    query: "INSERT (:Person {name: 'Richard Hendricks'})-[:KNOWS]->(:Person {name: 'Jared Dunn'})",
-    language: "gql",
+    query: {
+      gql: "INSERT (:Person {name: 'Richard Hendricks'})-[:KNOWS]->(:Person {name: 'Jared Dunn'})",
+      cypher: "CREATE (:Person {name: 'Richard Hendricks'})-[:KNOWS]->(:Person {name: 'Jared Dunn'})",
+    },
   },
-  {
-    name: "Find by name",
-    query: "MATCH (p:Person {name: 'Richard Hendricks'})-[r]-(other) RETURN p, r, other",
-    language: "gql",
-  },
+  { name: "Find by name", query: both("MATCH (p:Person {name: 'Richard Hendricks'})-[r]-(other) RETURN p, r, other") },
 ];
 
-const RDF_EXAMPLES: { name: string; query: string; language?: LanguageId }[] = [
-  { name: "All triples", query: "SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 25", language: "sparql" },
-  { name: "Count triples", query: "SELECT (COUNT(*) AS ?triples) WHERE { ?s ?p ?o }", language: "sparql" },
+const RDF_EXAMPLES: Example[] = [
+  { name: "All triples", query: { sparql: "SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 25" } },
+  { name: "Count triples", query: { sparql: "SELECT (COUNT(*) AS ?triples) WHERE { ?s ?p ?o }" } },
   {
     name: "Insert a triple",
-    query: 'INSERT DATA { <http://example.org/richard> <http://xmlns.com/foaf/0.1/name> "Richard Hendricks" }',
-    language: "sparql",
+    query: { sparql: 'INSERT DATA { <http://example.org/richard> <http://xmlns.com/foaf/0.1/name> "Richard Hendricks" }' },
   },
 ];
 
@@ -119,7 +121,12 @@ export default function StudioSidebar() {
         <ServerRows />
       </SidebarSection>
 
-      <SidebarSection title="Databases" refused={databases.state === "refused" ? databases.refused : undefined}>
+      {/* A failed list is a note under the section's title, so it takes the section's padding */}
+      <SidebarSection
+        title="Databases"
+        refused={databases.state === "refused" ? databases.refused : undefined}
+        plain={databases.state === "failed"}
+      >
         {databases.state === "ready"
           ? databases.data.map((db) => (
               <SidebarItem
@@ -131,12 +138,18 @@ export default function StudioSidebar() {
               />
             ))
           : null}
+        {databases.state === "failed" ? (
+          <p className="st-note st-note-error" role="alert">
+            The database list did not load: {databases.message}
+          </p>
+        ) : null}
       </SidebarSection>
-      {databases.state === "failed" ? <p className="st-note">The database list did not load.</p> : null}
 
       <SidebarSection title={`Schema · ${activeDatabase}`} plain>
         {schema.state === "failed" ? (
-          <p className="st-note">The schema did not load.</p>
+          <p className="st-note st-note-error" role="alert">
+            The schema did not load: {schema.message}
+          </p>
         ) : schema.state === "loading" ? null : (
           <SchemaList
             labels={schemaEntries.labels}
@@ -163,13 +176,14 @@ export default function StudioSidebar() {
       ) : null}
 
       <SidebarSection title="Examples">
-        {examples.map((example) => (
-          <SidebarItem
-            key={example.name}
-            label={example.name}
-            onClick={() => open(example.query, example.language)}
-          />
-        ))}
+        {examples.map((example) => {
+          // In the tab's language when the example has it, else in the first one it has
+          const [language, query] = Object.entries(example.query).find(([l]) => l === workbench.language) ??
+            Object.entries(example.query)[0];
+          return (
+            <SidebarItem key={example.name} label={example.name} onClick={() => open(query, language as LanguageId)} />
+          );
+        })}
       </SidebarSection>
     </Sidebar>
   );

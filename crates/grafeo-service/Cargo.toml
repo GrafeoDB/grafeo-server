@@ -34,7 +34,6 @@ subtle = { version = "2", optional = true }
 sha2 = { version = "0.11", optional = true }
 rand = { version = "0.10", optional = true }
 hex = { version = "0.4", optional = true }
-chrono = { version = "0.4", optional = true }
 
 # OpenAPI (optional — activated by HTTP transport crate)
 utoipa = { version = "6", optional = true }
@@ -56,6 +55,9 @@ all-languages = ["gql", "cypher", "sparql", "gremlin", "graphql", "sql-pgq"]
 
 # Engine: graph algorithms
 algos = ["grafeo-engine/algos"]
+
+# Engine: point functions, point(), distance() and withinBBox()
+spatial = ["grafeo-engine/spatial"]
 
 # Engine: storage & execution
 parallel = ["grafeo-engine/parallel"]
@@ -120,7 +122,7 @@ push-changefeed = ["sync"]
 replication = ["sync"]
 
 # Auth provider
-auth = ["dep:subtle", "dep:sha2", "dep:rand", "dep:hex", "dep:chrono"]
+auth = ["dep:subtle", "dep:sha2", "dep:rand", "dep:hex"]
 
 # OpenAPI schema derives (utoipa::ToSchema)
 openapi = ["dep:utoipa"]

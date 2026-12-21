@@ -47,7 +47,7 @@ pub use state::AppState;
     info(
         title = "Grafeo Server API",
         description = "HTTP API for the Grafeo graph database engine.\n\nSupports GQL, Cypher, GraphQL, Gremlin, SPARQL, and SQL/PGQ query languages with both auto-commit and explicit transaction modes.\n\nAll query languages support CALL procedures for 22+ built-in graph algorithms (PageRank, BFS, WCC, Dijkstra, Louvain, etc.).\n\nMulti-database support: create, delete, and query named databases.",
-        version = "0.6.3",
+        version = "0.6.4",
         license(name = "Apache-2.0"),
     ),
     paths(
@@ -110,8 +110,8 @@ pub use state::AppState;
     ),
     components(
         schemas(
-            types::QueryRequest, types::QueryResponse, types::TxBeginRequest,
-            types::TransactionResponse, types::HealthResponse, types::EnabledFeatures, ErrorBody,
+            types::QueryRequest, types::QueryResponse, types::QueryWarning, types::TxBeginRequest,
+            types::TransactionResponse, types::HealthResponse, types::AuthStatus, types::EnabledFeatures, ErrorBody,
             types::CreateDatabaseRequest, types::DatabaseType, types::StorageMode,
             types::DatabaseOptions, types::ListDatabasesResponse, DatabaseSummary,
             types::DatabaseInfoResponse, types::DatabaseStatsResponse,
@@ -169,6 +169,25 @@ struct ApiDoc;
     routes::tokens::delete_token,
 ))]
 struct TokenApiDoc;
+
+/// Names the credentials a server with auth takes, so Swagger UI's Authorize
+/// button sends them: a bearer token always (`X-API-Key` takes the same), and
+/// a Basic login where one is configured. Either one is enough.
+#[cfg(feature = "auth")]
+fn add_security(openapi: &mut utoipa::openapi::OpenApi, basic: bool) {
+    use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityRequirement, SecurityScheme};
+    let components = openapi.components.get_or_insert_with(Default::default);
+    let mut schemes = vec![("bearer", HttpAuthScheme::Bearer)];
+    if basic {
+        schemes.push(("basic", HttpAuthScheme::Basic));
+    }
+    let mut security = Vec::new();
+    for (name, scheme) in schemes {
+        components.add_security_scheme(name, SecurityScheme::Http(Http::new(scheme)));
+        security.push(SecurityRequirement::new(name, Vec::<String>::new()));
+    }
+    openapi.security = Some(security);
+}
 
 // ---------------------------------------------------------------------------
 // Router
@@ -354,13 +373,16 @@ pub fn router(state: AppState) -> Router {
     );
 
     // Merge Swagger/OpenAPI routes into the main router BEFORE middleware
-    // layers, so they are subject to auth and rate limiting.
+    // layers, so they are subject to rate limiting (auth exempts them).
     #[allow(unused_mut)]
     let mut openapi = ApiDoc::openapi();
     #[cfg(feature = "auth")]
     {
         use utoipa::OpenApi;
         openapi.merge(TokenApiDoc::openapi());
+        if let Some(auth) = state.auth() {
+            add_security(&mut openapi, auth.basic_enabled());
+        }
     }
     let api = api.merge(SwaggerUi::new("/api/docs").url("/api/openapi.json", openapi));
 
@@ -379,8 +401,11 @@ pub fn router(state: AppState) -> Router {
             HeaderValue::from_static("no-store"),
         ));
 
-    // Explicit request body size limit
-    let body_limit = state.max_body_size();
+    // Explicit request body size limit; 0 is Axum's default of 2 MB, as `--max-body-size` says
+    let body_limit = match state.max_body_size() {
+        0 => 2_097_152,
+        limit => limit,
+    };
     let api = api.layer(DefaultBodyLimit::max(body_limit));
 
     let api = api
@@ -421,6 +446,19 @@ pub fn router(state: AppState) -> Router {
     ))
     .layer(cors_layer(&state))
     .with_state(state)
+}
+
+/// The router for in-process tests, whose requests name no host: each gets
+/// `Host: localhost`, as from a client on this machine, unless it sets one.
+#[cfg(test)]
+pub(crate) fn test_router(state: AppState) -> Router {
+    async fn on_localhost(mut req: axum::extract::Request) -> axum::extract::Request {
+        req.headers_mut()
+            .entry(axum::http::header::HOST)
+            .or_insert(HeaderValue::from_static("localhost"));
+        req
+    }
+    router(state).layer(axum::middleware::map_request(on_localhost))
 }
 
 /// Serve the HTTP router on the given listener with graceful shutdown.

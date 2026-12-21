@@ -11,6 +11,8 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use uuid::Uuid;
 
+use crate::error::ServiceError;
+
 /// A managed transaction session with its owning database name.
 pub struct ManagedSession {
     /// The underlying engine session with an open transaction.
@@ -34,6 +36,49 @@ pub struct ManagedSession {
     pub pending_writes: Vec<(String, grafeo_engine::database::WriteCounters)>,
     /// Writes not queued because `pending_writes` was full.
     pub pending_writes_dropped: u64,
+    /// Set when a statement conflicted and the transaction was rolled back
+    /// (see [`roll_back_after_conflict`]): its statements and its commit are
+    /// refused from then on.
+    pub rolled_back: bool,
+}
+
+impl ManagedSession {
+    fn idle_past(&self, ttl_secs: u64) -> bool {
+        self.last_used.elapsed().as_secs() > ttl_secs
+    }
+
+    /// Whether the caller may use the session now, and marks it used: it has
+    /// not been idle past `ttl_secs`, and an owner (set when auth is on) is the
+    /// caller.
+    pub fn admit(&mut self, ttl_secs: u64, caller_token_id: Option<&str>) -> bool {
+        if self.idle_past(ttl_secs)
+            || self
+                .owner_token_id
+                .as_deref()
+                .is_some_and(|owner| caller_token_id != Some(owner))
+        {
+            return false;
+        }
+        self.last_used = Instant::now();
+        true
+    }
+}
+
+/// Rolls back the open transaction of `session` when `result`, a statement's
+/// outcome in it, is a write conflict, and returns whether it did. The engine
+/// undoes only the conflicting statement, but a conflict promises the client
+/// that nothing of the transaction took effect: the writes before it must
+/// not commit with the ones after it.
+pub fn roll_back_after_conflict<T>(
+    session: &mut grafeo_engine::Session,
+    result: &Result<T, ServiceError>,
+) -> bool {
+    if !matches!(result, Err(ServiceError::TransactionConflict(_))) || !session.in_transaction() {
+        return false;
+    }
+    // A rollback that fails poisons the database; the transaction ends either way.
+    let _ = session.rollback();
+    true
 }
 
 /// Thread-safe global registry of open transaction sessions.
@@ -86,6 +131,7 @@ impl SessionRegistry {
             last_used: now,
             pending_writes: Vec::new(),
             pending_writes_dropped: 0,
+            rolled_back: false,
         }));
         self.sessions.insert(id.clone(), session);
         id
@@ -103,30 +149,24 @@ impl SessionRegistry {
         ttl_secs: u64,
         caller_token_id: Option<&str>,
     ) -> Option<Arc<Mutex<ManagedSession>>> {
-        let entry = self.sessions.get(session_id)?;
-        let arc = Arc::clone(entry.value());
-        drop(entry); // release DashMap shard lock
-
+        let arc = self.lookup(session_id)?;
         let mut session = arc.lock();
-        if session.last_used.elapsed().as_secs() > ttl_secs {
+        if session.idle_past(ttl_secs) {
             drop(session);
             self.sessions.remove(session_id);
             return None;
         }
-
-        // Verify session ownership: if the session has an owner, the
-        // caller must present the same token ID.
-        if let Some(ref owner) = session.owner_token_id {
-            match caller_token_id {
-                Some(caller) if caller == owner => {}
-                _ => return None,
-            }
-        }
-
-        session.last_used = Instant::now();
+        let admitted = session.admit(ttl_secs, caller_token_id);
         drop(session);
+        admitted.then_some(arc)
+    }
 
-        Some(arc)
+    /// The session's `Arc` without locking it, so a caller off the async
+    /// runtime can wait for a busy session, then [`admit`](ManagedSession::admit) itself.
+    pub fn lookup(&self, session_id: &str) -> Option<Arc<Mutex<ManagedSession>>> {
+        self.sessions
+            .get(session_id)
+            .map(|entry| Arc::clone(entry.value()))
     }
 
     /// Returns the database name for a session, if it exists.

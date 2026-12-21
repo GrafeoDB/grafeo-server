@@ -29,7 +29,8 @@ pub struct QueryRequest {
     /// Target database name (defaults to "default").
     #[serde(default)]
     pub database: Option<String>,
-    /// Per-query timeout override in milliseconds (0 = use server default).
+    /// Per-query timeout in milliseconds, which may shorten the server's `--query-timeout` but not lengthen it
+    /// (0 = the server's timeout).
     #[serde(default)]
     pub timeout_ms: Option<u64>,
 }
@@ -52,6 +53,22 @@ pub struct QueryResponse {
     /// What the statement's writes changed. Omitted when it wrote nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counters: Option<grafeo_service::types::WriteCountersInfo>,
+    /// The warnings the statement raised, each once, ordered by code; empty
+    /// when it raised none.
+    pub warnings: Vec<QueryWarning>,
+}
+
+/// A warning a statement raised: a completion condition of GQLSTATUS class
+/// `01`, as the engine gives it.
+#[derive(Serialize, ToSchema)]
+pub struct QueryWarning {
+    /// Its GQLSTATUS code, of class `01` (e.g. "01X01").
+    pub code: String,
+    /// "deprecation" for a form that still runs but is going away, "notice"
+    /// for anything else; later engine releases may add kinds.
+    pub kind: String,
+    /// What it says, naming the replacement of a deprecated form.
+    pub message: String,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -81,12 +98,30 @@ pub struct HealthResponse {
     pub persistent: bool,
     /// Whether the server is in read-only mode.
     pub read_only: bool,
+    /// Whether the server keeps backups (`--backup-dir`).
+    pub backups: bool,
     /// Server uptime in seconds.
     pub uptime_seconds: u64,
     /// Number of active transaction sessions across all databases.
     pub active_sessions: usize,
     /// Compiled feature flags for this build.
     pub features: EnabledFeatures,
+    /// How the server checks logins.
+    pub auth: AuthStatus,
+}
+
+/// How the server checks logins, so a client knows what to offer.
+#[derive(Serialize, ToSchema)]
+pub struct AuthStatus {
+    /// Whether the server checks credentials (a token, a Basic login or a
+    /// token store is configured).
+    pub credentials: bool,
+    /// Whether a Basic login (`--auth-user` and `--auth-password`) can
+    /// succeed. With credentials but no Basic login, a client signs in with
+    /// a bearer token.
+    pub basic: bool,
+    /// Whether the server keeps API tokens, so `/admin/tokens` manages them.
+    pub token_store: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -114,9 +149,10 @@ pub struct SystemResources {
 pub struct ResourceDefaults {
     /// Default memory limit in bytes (512 MB).
     pub memory_limit_bytes: u64,
-    /// Default storage mode.
+    /// Default storage mode: `Persistent` on a server with a data directory,
+    /// else `InMemory`.
     pub storage_mode: String,
-    /// Default WAL enabled state.
+    /// Default WAL enabled state: on with persistent storage.
     pub wal_enabled: bool,
     /// Default WAL durability mode.
     pub wal_durability: String,

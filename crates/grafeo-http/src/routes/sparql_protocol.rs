@@ -292,7 +292,7 @@ mod tests {
 
     fn app() -> axum::Router {
         let state = AppState::new_in_memory(300);
-        crate::router(state)
+        crate::test_router(state)
     }
 
     /// Helper: returns true if the sparql feature is active (query execution

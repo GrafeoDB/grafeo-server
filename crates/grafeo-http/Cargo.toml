@@ -22,7 +22,7 @@ utoipa = { version = "6", features = ["axum_extras"] }
 utoipa-swagger-ui = { version = "10", features = ["axum"] }
 
 # System info
-sysinfo = "0.39"
+sysinfo = "0.40"
 
 # Serialization
 serde = { workspace = true }
@@ -43,7 +43,7 @@ tokio-util = { version = "0.7", features = ["io"] }
 
 # TLS (optional)
 tokio-rustls = { version = "0.26", optional = true }
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"], optional = true }
 hyper = { version = "1", features = ["http1", "http2", "server"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"], optional = true }
 

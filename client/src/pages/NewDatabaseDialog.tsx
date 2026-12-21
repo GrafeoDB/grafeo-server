@@ -1,16 +1,22 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { Button, Dialog } from "@grafeo-db/ui";
+import { useEffect, useState } from "react";
+import {
+  Button, Checkbox, Dialog, Field, FieldSet, FileInput, Fold, NumberInput, Select, TextInput,
+} from "@grafeo-db/ui";
 import { api } from "../api/client";
 import type { DatabaseType, SectionName, StorageMode, SystemResources, TierOverride } from "../types/api";
 import { bytesText } from "../shell/format";
 import { errorMessage } from "./common";
 
-const TYPES: { id: DatabaseType; name: string; gloss: string }[] = [
-  { id: "Lpg", name: "LPG", gloss: "labeled property graph" },
-  { id: "Rdf", name: "RDF", gloss: "triple store, queried with SPARQL" },
-  { id: "OwlSchema", name: "OWL schema", gloss: "RDF with an OWL ontology" },
-  { id: "RdfsSchema", name: "RDFS schema", gloss: "RDF with an RDFS schema" },
-  { id: "JsonSchema", name: "JSON Schema", gloss: "LPG with JSON Schema constraints" },
+const TYPES: { value: DatabaseType; label: string; detail: string }[] = [
+  { value: "Lpg", label: "LPG", detail: "labeled property graph" },
+  { value: "Rdf", label: "RDF", detail: "triple store, queried with SPARQL" },
+  { value: "OwlSchema", label: "OWL schema", detail: "RDF with an OWL ontology" },
+  { value: "RdfsSchema", label: "RDFS schema", detail: "RDF with an RDFS schema" },
+  { value: "JsonSchema", label: "JSON Schema", detail: "LPG with JSON Schema constraints" },
+];
+const MODES: { value: StorageMode; label: string }[] = [
+  { value: "InMemory", label: "In memory" },
+  { value: "Persistent", label: "Persistent" },
 ];
 const SCHEMA_TYPES = new Set<DatabaseType>(["OwlSchema", "RdfsSchema", "JsonSchema"]);
 const SECTIONS: SectionName[] = [
@@ -18,13 +24,18 @@ const SECTIONS: SectionName[] = [
 ];
 /** Sections the engine cannot memory-map, so keeping them on disk is not offered. */
 const NON_SPILLABLE = new Set<SectionName>(["Catalog", "LpgStore", "RdfStore"]);
+const tierOptions = (section: SectionName): { value: TierOverride; label: string }[] => [
+  { value: "auto", label: "Automatic" },
+  { value: "force_ram", label: "Keep in RAM" },
+  ...(NON_SPILLABLE.has(section) ? [] : [{ value: "force_disk" as const, label: "Keep on disk" }]),
+];
 const DURABILITY = [
-  { id: "sync", name: "sync: every commit is on disk before it returns" },
-  { id: "batch", name: "batch: commits are written in groups" },
-  { id: "adaptive", name: "adaptive: batch under load, sync when quiet" },
-  { id: "nosync", name: "nosync: the operating system decides" },
+  { value: "sync", label: "sync", detail: "every commit is on disk before it returns" },
+  { value: "batch", label: "batch", detail: "commits are written in groups" },
+  { value: "adaptive", label: "adaptive", detail: "batch under load, sync when quiet" },
+  { value: "nosync", label: "nosync", detail: "the operating system decides" },
 ] as const;
-type Durability = (typeof DURABILITY)[number]["id"];
+type Durability = (typeof DURABILITY)[number]["value"];
 
 const MB = 1024 * 1024;
 const MIN_MEMORY_MB = 64;
@@ -54,6 +65,7 @@ export default function NewDatabaseDialog(props: Props) {
 /** The open dialog: mounted only while open, so each opening starts from the server's defaults. */
 function OpenNewDatabaseDialog({ onClose, onCreated }: Props) {
   const [resources, setResources] = useState<SystemResources | null>(null);
+  const [resourcesError, setResourcesError] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [type, setType] = useState<DatabaseType>("Lpg");
   const [schemaFile, setSchemaFile] = useState<File | null>(null);
@@ -80,22 +92,22 @@ function OpenNewDatabaseDialog({ onClose, onCreated }: Props) {
         setDurability((r.defaults.wal_durability as Durability) ?? "batch");
         setBackwardEdges(r.defaults.backward_edges);
       })
-      .catch(() => {
-        // Without the server's limits the form keeps its own defaults; the server still checks the request.
+      .catch((err: unknown) => {
+        // Without the server's limits the form keeps its own defaults, says so, and the server still checks the request.
+        if (!cancelled) setResourcesError(errorMessage(err));
       });
     return () => {
       cancelled = true;
     };
   }, []);
 
-  const types = resources ? TYPES.filter((t) => resources.available_types.includes(t.id)) : TYPES.slice(0, 2);
+  const types = resources ? TYPES.filter((t) => resources.available_types.includes(t.value)) : TYPES.slice(0, 2);
   const needsSchema = SCHEMA_TYPES.has(type);
   const memory = Number(memoryMb);
   const memoryValid = memoryMb.trim() === "" || (Number.isInteger(memory) && memory >= MIN_MEMORY_MB);
   const canCreate = name.trim() !== "" && (!needsSchema || schemaFile !== null) && memoryValid && !submitting;
 
-  const submit = async (e?: FormEvent) => {
-    e?.preventDefault();
+  const submit = async () => {
     if (!canCreate) return;
     setError(null);
     setSubmitting(true);
@@ -131,187 +143,122 @@ function OpenNewDatabaseDialog({ onClose, onCreated }: Props) {
       return next;
     });
 
+  const persistentOff = resources !== null && !resources.persistent_available;
   return (
     <Dialog
       open
       onClose={onClose}
       title="New database"
+      onSubmit={() => void submit()}
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
-          <Button variant="primary" disabled={!canCreate} onClick={() => void submit()}>
+          <Button type="submit" variant="primary" disabled={!canCreate}>
             {submitting ? "Creating…" : "Create database"}
           </Button>
         </>
       }
     >
-      <form className="st-fields" onSubmit={(e) => void submit(e)}>
-        <div className="gu-field">
-          <label htmlFor="st-db-name">Name</label>
-          <input
-            id="st-db-name"
-            className="gu-input"
-            placeholder="my-graph"
-            value={name}
-            autoFocus
-            onChange={(e) => setName(e.target.value)}
-          />
-        </div>
+      <div className="gu-panel-form">
+        <Field label="Name">
+          <TextInput value={name} onChange={setName} placeholder="my-graph" autoComplete="off" spellCheck={false} />
+        </Field>
+        {resourcesError ? (
+          <p className="st-error" role="alert">
+            The server's options did not load ({resourcesError}), so only LPG and RDF in memory are offered.
+          </p>
+        ) : null}
 
-        <details className="st-more">
-          <summary>More options</summary>
-
-          <fieldset className="st-group">
-            <legend>Graph model</legend>
-            <div className="st-fields">
-              <div className="gu-field">
-                <label htmlFor="st-db-type">Type</label>
-                <select
-                  id="st-db-type"
-                  className="gu-input"
-                  value={type}
-                  onChange={(e) => setType(e.target.value as DatabaseType)}
-                >
-                  {types.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name}: {t.gloss}
-                    </option>
-                  ))}
-                </select>
-              </div>
+        <Fold title="More options" className="st-more">
+          <div className="gu-panel-form st-more-body">
+            <FieldSet legend="Graph model">
+              <Field label="Type">
+                <Select options={types} value={type} onChange={(next) => setType(next as DatabaseType)} />
+              </Field>
               {needsSchema ? (
-                <div className="gu-field">
-                  <label htmlFor="st-db-schema">Schema file</label>
-                  <input
-                    id="st-db-schema"
-                    className="gu-input"
-                    type="file"
+                <Field label="Schema file" hint="This type needs its schema. The database is created with it loaded.">
+                  <FileInput
+                    value={schemaFile}
+                    onChange={setSchemaFile}
                     accept={type === "JsonSchema" ? ".json" : ".ttl,.owl,.rdf,.xml,.nt,.n3,.jsonld"}
-                    onChange={(e) => setSchemaFile(e.target.files?.[0] ?? null)}
                   />
-                  <span className="st-hint">This type needs its schema. The database is created with it loaded.</span>
-                </div>
+                </Field>
               ) : null}
-            </div>
-          </fieldset>
+            </FieldSet>
 
-          <fieldset className="st-group">
-            <legend>Storage</legend>
-            <div className="st-fields">
-              <div className="gu-field">
-                <label htmlFor="st-db-storage">Mode</label>
-                <select
-                  id="st-db-storage"
-                  className="gu-input"
+            <FieldSet legend="Storage">
+              <Field
+                label="Mode"
+                hint={persistentOff ? "This server runs without a data directory, so databases live in memory." : undefined}
+              >
+                <Select
+                  options={MODES}
                   value={storage}
-                  disabled={resources !== null && !resources.persistent_available}
-                  onChange={(e) => {
-                    const next = e.target.value as StorageMode;
+                  disabled={persistentOff}
+                  onChange={(value) => {
+                    const next = value as StorageMode;
                     setStorage(next);
                     // A persistent database starts with its write-ahead log on.
                     if (next === "Persistent") setWal(true);
                   }}
-                >
-                  <option value="InMemory">In memory</option>
-                  <option value="Persistent">Persistent</option>
-                </select>
-                {resources !== null && !resources.persistent_available ? (
-                  <span className="st-hint">This server runs without a data directory, so databases live in memory.</span>
-                ) : null}
-              </div>
-              <div className="gu-field">
-                <label htmlFor="st-db-memory">Memory limit (MB)</label>
-                <input
-                  id="st-db-memory"
-                  className="gu-input st-epoch"
-                  type="number"
-                  min={MIN_MEMORY_MB}
-                  step={64}
-                  value={memoryMb}
-                  aria-invalid={!memoryValid || undefined}
-                  onChange={(e) => setMemoryMb(e.target.value)}
                 />
-                <span className="st-hint">
-                  At least {MIN_MEMORY_MB} MB.
-                  {resources ? ` ${bytesText(resources.available_memory_bytes)} available on the server.` : null}
-                  {storage === "Persistent" ? " Past the limit, sections spill to disk." : null}
-                </span>
-              </div>
+              </Field>
+              <Field
+                label="Memory limit (MB)"
+                hint={[
+                  `At least ${MIN_MEMORY_MB} MB.`,
+                  resources ? `${bytesText(resources.available_memory_bytes)} available on the server.` : null,
+                  storage === "Persistent" ? "Past the limit, sections spill to disk." : null,
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+                error={memoryValid ? undefined : `A whole number of MB, from ${MIN_MEMORY_MB}.`}
+              >
+                <NumberInput value={memoryMb} onChange={setMemoryMb} min={MIN_MEMORY_MB} step={64} />
+              </Field>
               {storage === "Persistent" ? (
-                <div className="gu-field">
-                  <span className="st-field-label">Section tiers</span>
-                  <span className="st-hint">Where each section lives; Automatic follows the memory limit.</span>
-                  <div className="st-fields">
+                <FieldSet legend="Section tiers" hint="Where each section lives; Automatic follows the memory limit.">
+                  <div className="st-tiers">
                     {SECTIONS.map((section) => (
-                      <div className="st-field-row" key={section}>
-                        <label htmlFor={`st-tier-${section}`} className="st-mono st-tier-label">
-                          {section}
-                        </label>
-                        <select
-                          id={`st-tier-${section}`}
-                          className="gu-input"
-                          value={tiers[section] ?? "auto"}
-                          onChange={(e) => setTier(section, e.target.value as TierOverride)}
-                        >
-                          <option value="auto">Automatic</option>
-                          <option value="force_ram">Keep in RAM</option>
-                          {NON_SPILLABLE.has(section) ? null : <option value="force_disk">Keep on disk</option>}
-                        </select>
-                      </div>
+                      <Select
+                        key={section}
+                        label={<span className="gu-mono">{section}</span>}
+                        options={tierOptions(section)}
+                        value={tiers[section] ?? "auto"}
+                        onChange={(tier) => setTier(section, tier as TierOverride)}
+                      />
                     ))}
                   </div>
-                </div>
+                </FieldSet>
               ) : null}
-            </div>
-          </fieldset>
+            </FieldSet>
 
-          <fieldset className="st-group">
-            <legend>Durability</legend>
-            <div className="st-fields">
-              <label className="st-inline">
-                <input type="checkbox" checked={wal} onChange={(e) => setWal(e.target.checked)} />
-                Write-ahead log
-              </label>
+            <FieldSet legend="Durability">
+              <Checkbox label="Write-ahead log" checked={wal} onChange={setWal} />
               {wal ? (
-                <div className="gu-field">
-                  <label htmlFor="st-db-durability">Commit durability</label>
-                  <select
-                    id="st-db-durability"
-                    className="gu-input"
-                    value={durability}
-                    onChange={(e) => setDurability(e.target.value as Durability)}
-                  >
-                    {DURABILITY.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                <Field label="Commit durability">
+                  <Select options={DURABILITY} value={durability} onChange={(next) => setDurability(next as Durability)} />
+                </Field>
               ) : null}
-            </div>
-          </fieldset>
+            </FieldSet>
 
-          <fieldset className="st-group">
-            <legend>Traversal</legend>
-            <div className="st-fields">
-              <label className="st-inline">
-                <input type="checkbox" checked={backwardEdges} onChange={(e) => setBackwardEdges(e.target.checked)} />
-                Backward edges
-              </label>
-              <span className="st-hint">Incoming relationships are found as fast as outgoing ones, for more memory.</span>
-            </div>
-          </fieldset>
-        </details>
+            <FieldSet legend="Traversal">
+              <Checkbox
+                label="Backward edges"
+                hint="Incoming relationships are found as fast as outgoing ones, for more memory."
+                checked={backwardEdges}
+                onChange={setBackwardEdges}
+              />
+            </FieldSet>
+          </div>
+        </Fold>
 
         {error ? (
           <p className="st-error" role="alert">
             {error}
           </p>
         ) : null}
-        {/* Enter in a field submits */}
-        <button type="submit" hidden />
-      </form>
+      </div>
     </Dialog>
   );
 }

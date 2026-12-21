@@ -1405,7 +1405,7 @@ fn segment_to_entry(seg: BackupSegment, database: String) -> types::BackupEntry 
     }
 }
 
-fn millis_to_iso(ms: u64) -> String {
+pub(crate) fn millis_to_iso(ms: u64) -> String {
     let secs = ms / 1000;
     let millis = ms % 1000;
     let days = secs / 86400;
@@ -2327,9 +2327,11 @@ mod tests {
     async fn epoch_restore_keeps_cdc_on_a_primary() {
         let data_dir = tempfile::tempdir().unwrap();
         let backup_dir = tempfile::tempdir().unwrap();
-        let mut mgr =
-            crate::database::DatabaseManager::new(Some(data_dir.path().to_str().unwrap()), false);
-        mgr.set_cdc_enabled(true);
+        let mgr = crate::database::DatabaseManager::try_new_with_cdc(
+            Some(data_dir.path().to_str().unwrap()),
+            false,
+        )
+        .unwrap();
         mgr.get("default")
             .unwrap()
             .db()
@@ -2353,9 +2355,11 @@ mod tests {
     async fn full_restore_keeps_cdc_on_a_primary() {
         let data_dir = tempfile::tempdir().unwrap();
         let backup_dir = tempfile::tempdir().unwrap();
-        let mut mgr =
-            crate::database::DatabaseManager::new(Some(data_dir.path().to_str().unwrap()), false);
-        mgr.set_cdc_enabled(true);
+        let mgr = crate::database::DatabaseManager::try_new_with_cdc(
+            Some(data_dir.path().to_str().unwrap()),
+            false,
+        )
+        .unwrap();
         mgr.get("default")
             .unwrap()
             .db()

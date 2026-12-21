@@ -67,4 +67,4 @@ jobs:
             org.opencontainers.image.title=Grafeo Server (${{ matrix.variant }})
             org.opencontainers.image.version=${{ steps.version.outputs.VERSION }}
             org.opencontainers.image.source=https://github.com/GrafeoDB/grafeo-server
-            org.opencontainers.image.description=Grafeo graph database server — ${{ matrix.variant }} variant
+            org.opencontainers.image.description=Grafeo graph database server, ${{ matrix.variant }} variant
