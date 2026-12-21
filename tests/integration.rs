@@ -11192,3 +11192,65 @@ async fn bolt_takes_zoned_datetime_parameters() {
         other => panic!("expected a client error, got {other:?}"),
     }
 }
+
+/// `--query-timeout` holds on Bolt: a statement past it fails with
+/// `TransactionTimedOut` (it used to run to completion), and the engine
+/// stops it, so the session answers again right after RESET.
+#[cfg(feature = "bolt")]
+#[tokio::test]
+async fn bolt_enforces_the_query_timeout() {
+    let config = grafeo_service::ServiceConfig {
+        data_dir: None,
+        read_only: false,
+        allow_external_access: false,
+        session_ttl: 300,
+        query_timeout: 1,
+        rate_limit: 0,
+        rate_limit_window: 60,
+        #[cfg(feature = "auth")]
+        auth_token: None,
+        #[cfg(feature = "auth")]
+        auth_user: None,
+        #[cfg(feature = "auth")]
+        auth_password: None,
+        #[cfg(feature = "auth")]
+        token_store_path: None,
+        #[cfg(feature = "replication")]
+        replication_mode: grafeo_service::replication::ReplicationMode::Standalone,
+        backup_dir: None,
+        backup_retention: None,
+        audit: None,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    drop(listener);
+    let backend = grafeo_boltr::GrafeoBackend::new(grafeo_service::ServiceState::new(&config))
+        .with_advertise_addr(addr);
+    tokio::spawn(async move {
+        grafeo_boltr::serve(backend, addr, grafeo_boltr::BoltrOptions::default())
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let mut session = boltr::client::BoltSession::connect(addr).await.unwrap();
+    let started = std::time::Instant::now();
+    // 100 million rows: minutes in a debug build without the timeout.
+    let slow = "UNWIND range(1, 10000) AS a UNWIND range(1, 10000) AS b \
+                WITH a, b WHERE (a * b) % 7 = 99 RETURN count(*)";
+    match session.run(slow).await {
+        Err(boltr::BoltError::Query { code, .. }) => {
+            assert_eq!(code, "Neo.ClientError.Transaction.TransactionTimedOut");
+        }
+        other => panic!("expected a timeout, got {other:?}"),
+    }
+    session.reset().await.unwrap();
+    let result = session.run("RETURN 1 AS one").await.unwrap();
+    assert_eq!(result.records[0][0], boltr::types::BoltValue::Integer(1));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(15),
+        "the statement kept running: {elapsed:?}"
+    );
+    session.close().await.unwrap();
+}

@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use grafeo_service::ServiceState;
 use grafeo_service::error::ServiceError;
-use grafeo_service::query::QueryService;
+use grafeo_service::query::{QueryService, run_with_timeout};
 
 use crate::encode::{convert_params, grafeo_to_bolt};
 
@@ -41,12 +41,6 @@ struct GrafeoSession {
 }
 
 impl GrafeoSession {
-    /// The engine session, or the error for a connection that has not
-    /// authenticated.
-    fn engine(&self) -> Result<&grafeo_engine::Session, BoltError> {
-        self.engine_session.as_ref().ok_or_else(unauthenticated)
-    }
-
     /// The engine session, mutably, or the error for a connection that has
     /// not authenticated.
     fn engine_mut(&mut self) -> Result<&mut grafeo_engine::Session, BoltError> {
@@ -313,32 +307,28 @@ impl BoltBackend for GrafeoBackend {
         let policy = self.state.remote_policy();
         let session_arc = self.get_session(session)?;
 
-        // A session that has not authenticated stays without an engine
-        // session: RESET never grants what LOGON did not.
-        {
+        // Off the runtime: drivers RESET right after a timeout, while the
+        // statement may still hold the session until the engine stops it.
+        tokio::task::spawn_blocking(move || {
             let mut s = session_arc.lock();
-            if s.engine_session.is_none() {
-                "default".clone_into(&mut s.database);
-                return Ok(());
+            // A session that has not authenticated stays without an engine
+            // session: RESET never grants what LOGON did not.
+            if s.engine_session.is_some() {
+                // Preserve identity across reset.
+                #[cfg(feature = "auth")]
+                let identity = s.identity.clone();
+                #[cfg(not(feature = "auth"))]
+                let identity = None;
+                s.engine_session = Some(grafeo_service::remote::remote_session(
+                    &entry.db(),
+                    identity,
+                    policy,
+                ));
             }
-        }
-
-        // Preserve identity across reset.
-        #[cfg(feature = "auth")]
-        let identity = session_arc.lock().identity.clone();
-
-        #[cfg(not(feature = "auth"))]
-        let identity = None;
-        let engine_session = tokio::task::spawn_blocking(move || {
-            grafeo_service::remote::remote_session(&entry.db(), identity, policy)
+            "default".clone_into(&mut s.database);
         })
         .await
-        .map_err(BoltError::backend)?;
-
-        let mut s = session_arc.lock();
-        s.engine_session = Some(engine_session);
-        "default".clone_into(&mut s.database);
-        Ok(())
+        .map_err(BoltError::backend)
     }
 
     async fn execute(
@@ -364,23 +354,31 @@ impl BoltBackend for GrafeoBackend {
             .unwrap_or("cypher")
             .to_owned();
 
-        let result = tokio::task::spawn_blocking(move || {
-            let session = session_arc.lock();
-            let engine = session.engine()?;
+        // `--query-timeout`, as on HTTP. The engine gets it too (None lifts its
+        // own default), so a timed-out statement stops rather than holding
+        // the session until it ends.
+        let timeout = self.state.effective_timeout(None);
+        let result = run_with_timeout(timeout, move || {
+            let mut session = session_arc.lock();
+            let engine = session
+                .engine_session
+                .as_mut()
+                .ok_or(ServiceError::Unauthorized)?;
+            engine.set_query_timeout(timeout);
             let params_opt = if params.is_empty() {
                 None
             } else {
                 Some(&params)
             };
-            QueryService::dispatch(engine, &statement, Some(&language), params_opt).map_err(|e| {
-                bolt_error(e, |message| BoltError::Query {
-                    code: boltr::status::SYNTAX_ERROR.to_string(),
-                    message,
-                })
-            })
+            QueryService::dispatch(engine, &statement, Some(&language), params_opt)
         })
         .await
-        .map_err(BoltError::backend)??;
+        .map_err(|e| {
+            bolt_error(e, |message| BoltError::Query {
+                code: boltr::status::SYNTAX_ERROR.to_string(),
+                message,
+            })
+        })?;
 
         if result.counters.contains_updates() {
             let s = audit_session.lock();
@@ -557,6 +555,7 @@ impl BoltBackend for GrafeoBackend {
 /// GQLSTATUS of each code to the FAILURE for Bolt 5.7 drivers.
 fn bolt_error(error: ServiceError, other: impl FnOnce(String) -> BoltError) -> BoltError {
     let code = match &error {
+        ServiceError::Unauthorized => return unauthenticated(),
         ServiceError::Forbidden(_) => return BoltError::Forbidden(error.to_string()),
         ServiceError::TransactionConflict(_) => boltr::status::TRANSACTION_OUTDATED,
         ServiceError::Unavailable(_) => boltr::status::DATABASE_UNAVAILABLE,
