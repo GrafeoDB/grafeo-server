@@ -194,8 +194,10 @@ fn rollback_create(dir: &Path, created_dir: bool) {
 /// never adopt or overwrite: `data.grafeo` and its WAL, the legacy
 /// `grafeo.db` and its WAL that startup migrates, the pre-restore copy
 /// of an interrupted epoch restore with its WAL, and the 0.5.x files engine
-/// 0.6 keeps when it migrates a database (`data.grafeo.pre-0.6` and its WAL),
-/// which may be the only copy of that database. An entry of any kind counts,
+/// 0.6 keeps when it migrates a database (`data.grafeo.pre-0.6` and its WAL)
+/// and the 0.6.3 file engine 0.6.4 keeps at its first checkpoint
+/// (`data.grafeo.pre-0.6.4` and its WAL), each of which may be the only copy
+/// of that database an older server opens. An entry of any kind counts,
 /// a dangling symbolic link included (the engine would create the file it
 /// points to), and so does an entry that cannot be checked for any reason
 /// but its absence.
@@ -209,6 +211,8 @@ fn database_files_present(dir: &Path) -> Vec<PathBuf> {
         "data.grafeo.pre-restore.wal",
         "data.grafeo.pre-0.6",
         "data.grafeo.pre-0.6.wal",
+        "data.grafeo.pre-0.6.4",
+        "data.grafeo.pre-0.6.4.wal",
     ]
     .iter()
     .map(|file| dir.join(file))
@@ -2100,6 +2104,22 @@ mod tests {
             std::fs::read(db_dir.join("data.grafeo.wal")).unwrap(),
             b"unreplayed"
         );
+    }
+
+    #[test]
+    fn create_refuses_the_copy_an_older_server_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("kept");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::write(db_dir.join("data.grafeo.pre-0.6.4"), b"0.6.3 file").unwrap();
+        let before = dir_listing(&db_dir);
+
+        let mgr = DatabaseManager::new(Some(dir.path().to_str().unwrap()), false);
+        let err = mgr
+            .create(&persistent_request("kept", DatabaseOptions::default()))
+            .unwrap_err();
+        assert!(matches!(err, ServiceError::Conflict(_)), "got: {err}");
+        assert_eq!(dir_listing(&db_dir), before);
     }
 
     #[test]
