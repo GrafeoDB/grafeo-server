@@ -48,10 +48,21 @@ async fn studio_index<E: Embed>(request: HeaderMap) -> Response {
 
 async fn studio_static<E: Embed>(uri: Uri, request: HeaderMap) -> Response {
     let path = uri.path().trim_start_matches("/studio/");
-    serve_file::<E>(path, &request)
-        // SPA fallback: serve index.html for client-side routes
-        .or_else(|| serve_file::<E>("index.html", &request))
-        .unwrap_or_else(not_built)
+    if let Some(file) = serve_file::<E>(path, &request) {
+        return file;
+    }
+    // A name with an extension asks for a file, which is missing: index.html
+    // in its place would reach a script or stylesheet tag as HTML. Client-side
+    // routes never have one (a database name has no dot).
+    if path
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| name.contains('.'))
+    {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    // SPA fallback: serve index.html for client-side routes
+    serve_file::<E>("index.html", &request).unwrap_or_else(not_built)
 }
 
 fn not_built() -> Response {
@@ -173,6 +184,28 @@ mod tests {
                 "{path}"
             );
             assert_eq!(header_of(&page, &header::X_FRAME_OPTIONS), Some("DENY"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_is_a_404_and_a_route_gets_the_page() {
+        for path in [
+            "/studio/nonexistent.js",
+            "/studio/assets/index-00000000.css",
+            "/studio/licenses/MISSING.txt",
+        ] {
+            let resp = fetch(path, &[]).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+            assert_ne!(
+                header_of(&resp, &header::CONTENT_TYPE),
+                Some("text/html"),
+                "{path}"
+            );
+        }
+        for path in ["/studio/databases/my-graph_2", "/studio/saved-queries"] {
+            let resp = fetch(path, &[]).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            assert_eq!(header_of(&resp, &header::CONTENT_TYPE), Some("text/html"));
         }
     }
 
