@@ -60,42 +60,49 @@ COPY --from=ui-builder /ui/dist client/dist/
 RUN cargo build --release --features full && \
     strip target/release/grafeo-server
 
-# --- Runtime: GWP wire-protocol-only (no HTTP healthcheck) ---
+# --- Runtime: GWP wire-protocol-only (a port check for health) ---
 FROM debian:trixie-slim AS runtime-gwp
 RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
 VOLUME /data
+# Settings come from the environment, so arguments to `docker run` add to them where a CMD would be replaced
+ENV GRAFEO_HOST=0.0.0.0 GRAFEO_DATA_DIR=/data GRAFEO_GWP_PORT=7688
 EXPOSE 7688
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/$GRAFEO_GWP_PORT' || exit 1
 ENTRYPOINT ["grafeo-server"]
-CMD ["--host", "0.0.0.0", "--data-dir", "/data"]
 
-# --- Runtime: Bolt wire-protocol-only (no HTTP healthcheck) ---
+# --- Runtime: Bolt wire-protocol-only (a port check for health) ---
 FROM debian:trixie-slim AS runtime-bolt
 RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
 VOLUME /data
+ENV GRAFEO_HOST=0.0.0.0 GRAFEO_DATA_DIR=/data GRAFEO_BOLT_PORT=7687
 EXPOSE 7687
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/$GRAFEO_BOLT_PORT' || exit 1
 ENTRYPOINT ["grafeo-server"]
-CMD ["--host", "0.0.0.0", "--data-dir", "/data"]
 
 # --- Runtime: shared HTTP base ---
 FROM debian:trixie-slim AS runtime-http
 RUN apt-get update && apt-get install -y ca-certificates curl && rm -rf /var/lib/apt/lists/*
 VOLUME /data
+ENV GRAFEO_HOST=0.0.0.0 GRAFEO_PORT=7474 GRAFEO_DATA_DIR=/data
 EXPOSE 7474
+# Follows GRAFEO_PORT, and answers over HTTPS when the server has a certificate
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD curl -sf http://localhost:7474/health || exit 1
+    CMD curl -sf "http://localhost:$GRAFEO_PORT/health" || curl -sfk "https://localhost:$GRAFEO_PORT/health" || exit 1
 ENTRYPOINT ["grafeo-server"]
-CMD ["--host", "0.0.0.0", "--port", "7474", "--data-dir", "/data"]
 
 # --- Runtime: full (all ports) ---
 FROM debian:trixie-slim AS runtime-full
 RUN apt-get update && apt-get install -y ca-certificates curl && rm -rf /var/lib/apt/lists/*
 VOLUME /data
+# GWP and Bolt open next to HTTP; GRAFEO_GWP=false or GRAFEO_BOLT=false closes one
+ENV GRAFEO_HOST=0.0.0.0 GRAFEO_PORT=7474 GRAFEO_DATA_DIR=/data GRAFEO_GWP=true GRAFEO_BOLT=true
 EXPOSE 7474 7687 7688
+# Follows GRAFEO_PORT, and answers over HTTPS when the server has a certificate
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD curl -sf http://localhost:7474/health || exit 1
+    CMD curl -sf "http://localhost:$GRAFEO_PORT/health" || curl -sfk "https://localhost:$GRAFEO_PORT/health" || exit 1
 ENTRYPOINT ["grafeo-server"]
-# Next to HTTP, GWP and Bolt open only when asked for
-CMD ["--host", "0.0.0.0", "--port", "7474", "--data-dir", "/data", "--gwp", "--bolt"]
 
 # --- Final: gwp ---
 FROM runtime-gwp AS gwp
