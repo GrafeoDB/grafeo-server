@@ -29,7 +29,8 @@ pub struct QueryRequest {
     /// Target database name (defaults to "default").
     #[serde(default)]
     pub database: Option<String>,
-    /// Per-query timeout override in milliseconds (0 = use server default).
+    /// Per-query timeout in milliseconds, which may shorten the server's `--query-timeout` but not lengthen it
+    /// (0 = the server's timeout).
     #[serde(default)]
     pub timeout_ms: Option<u64>,
 }

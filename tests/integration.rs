@@ -1311,11 +1311,11 @@ async fn query_with_timeout_ms_succeeds() {
 }
 
 #[tokio::test]
-async fn query_with_timeout_zero_disables() {
+async fn query_with_timeout_zero_takes_the_server_timeout() {
     let base = spawn_server().await;
     let client = Client::new();
 
-    // timeout_ms: 0 means disabled for this query
+    // timeout_ms: 0 runs under the server's timeout
     let resp = client
         .post(format!("{base}/query"))
         .json(&json!({"query": "MATCH (n) RETURN count(n)", "timeout_ms": 0}))
@@ -8644,6 +8644,26 @@ async fn ready_endpoint_returns_200() {
 // ---------------------------------------------------------------------------
 // Batch query limit enforcement
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_body_limit_of_zero_is_the_default_2_mb() {
+    let state = grafeo_server::AppState::with_config(
+        grafeo_service::ServiceState::new_in_memory(300),
+        vec![],
+        grafeo_service::types::EnabledFeatures::default(),
+        vec![],
+        0,
+        1000,
+    );
+    let base = spawn_server_from_state(state).await;
+    let resp = Client::new()
+        .post(format!("{base}/query"))
+        .json(&json!({"query": "RETURN 1 AS one"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
 
 #[tokio::test]
 async fn batch_exceeding_max_size_rejected() {
