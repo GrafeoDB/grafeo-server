@@ -379,8 +379,11 @@ pub fn router(state: AppState) -> Router {
             HeaderValue::from_static("no-store"),
         ));
 
-    // Explicit request body size limit
-    let body_limit = state.max_body_size();
+    // Explicit request body size limit; 0 is Axum's default of 2 MB, as `--max-body-size` says
+    let body_limit = match state.max_body_size() {
+        0 => 2_097_152,
+        limit => limit,
+    };
     let api = api.layer(DefaultBodyLimit::max(body_limit));
 
     let api = api
