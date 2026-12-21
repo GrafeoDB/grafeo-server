@@ -9522,6 +9522,121 @@ async fn gwp_concurrent_merge_is_gqlstatus_40001() {
     assert_eq!(code, "40001", "a MERGE conflict is a serialization failure");
 }
 
+/// Counts the `:Marker` nodes over HTTP.
+async fn http_marker_count(client: &Client, base: &str) -> Value {
+    let resp = client
+        .post(format!("{base}/query"))
+        .json(&json!({"query": "MATCH (n:Marker) RETURN count(n) AS c"}))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = resp.json().await.unwrap();
+    body["rows"][0][0].clone()
+}
+
+/// Inserts `:Acct {id: 1}` over HTTP.
+async fn http_insert_acct(client: &Client, base: &str) {
+    let resp = client
+        .post(format!("{base}/query"))
+        .json(&json!({"query": "INSERT (:Acct {id: 1, v: 0})"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+/// Begins an HTTP transaction that writes `:Acct {id: 1}`, so another open
+/// transaction's write of the node conflicts (the first writer wins);
+/// returns the writer's session id.
+async fn http_acct_writer(client: &Client, base: &str) -> String {
+    let writer = http_begin(client, base).await;
+    let (status, body) =
+        http_tx_query(client, base, &writer, "MATCH (n:Acct {id: 1}) SET n.v = 1").await;
+    assert_eq!(status, 200, "{body}");
+    writer
+}
+
+/// A write conflict rolls the whole transaction back, as a conflict says
+/// ("nothing of the transaction took effect"): a later statement and the
+/// commit answer 409 saying so, where they ran and committed the writes
+/// before and after the conflict.
+#[tokio::test]
+async fn http_write_conflict_rolls_the_transaction_back() {
+    let base = spawn_server().await;
+    let client = Client::new();
+    http_insert_acct(&client, &base).await;
+    let tx = http_begin(&client, &base).await;
+    let (status, body) = http_tx_query(&client, &base, &tx, "INSERT (:Marker {n: 1})").await;
+    assert_eq!(status, 200, "{body}");
+    let writer = http_acct_writer(&client, &base).await;
+
+    let (status, body) =
+        http_tx_query(&client, &base, &tx, "MATCH (n:Acct {id: 1}) SET n.v = 2").await;
+    assert_eq!(status, 409, "{body}");
+    let (status, body) = http_commit(&client, &base, &writer).await;
+    assert_eq!(status, 200, "{body}");
+
+    let (status, body) = http_tx_query(&client, &base, &tx, "INSERT (:Marker {n: 2})").await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], "conflict", "{body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("rolled back")),
+        "{body}"
+    );
+    let (status, body) = http_commit(&client, &base, &tx).await;
+    assert_eq!(status, 409, "the commit is refused: {body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("rolled back")),
+        "{body}"
+    );
+    assert_eq!(http_marker_count(&client, &base).await, 0);
+}
+
+/// Over GWP a write conflict rolls the transaction back too: the conflict is
+/// 40001, a later statement and the commit 25I02 (transaction in a failed
+/// state), nothing of it persists, and the session begins a new one.
+#[cfg(feature = "gwp")]
+#[tokio::test]
+async fn gwp_write_conflict_rolls_the_transaction_back() {
+    let (http, gwp_endpoint) = spawn_server_with_gwp().await;
+    let client = Client::new();
+    http_insert_acct(&client, &http).await;
+    let conn = gwp::client::GqlConnection::connect(&gwp_endpoint)
+        .await
+        .unwrap();
+    let mut session = conn.create_session().await.unwrap();
+    let mut tx = session.begin_transaction().await.unwrap();
+    let mut cursor = tx.execute_simple("INSERT (:Marker {n: 1})").await.unwrap();
+    assert!(cursor.is_success().await.unwrap());
+    let writer = http_acct_writer(&client, &http).await;
+
+    let mut code_of = async |statement: &str| {
+        let mut cursor = tx.execute_simple(statement).await.unwrap();
+        assert!(!cursor.is_success().await.unwrap(), "{statement}");
+        let summary = cursor.summary().await.unwrap().cloned().unwrap();
+        summary.status.unwrap().code
+    };
+    assert_eq!(code_of("MATCH (n:Acct {id: 1}) SET n.v = 2").await, "40001");
+    let (status, body) = http_commit(&client, &http, &writer).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(code_of("INSERT (:Marker {n: 2})").await, "25I02");
+    match tx.commit().await {
+        Err(gwp::error::GqlError::Status { status }) => assert_eq!(status.code, "25I02"),
+        other => panic!("expected 25I02 from the commit, got {other:?}"),
+    }
+    assert_eq!(http_marker_count(&client, &http).await, 0);
+
+    let mut tx = session.begin_transaction().await.unwrap();
+    let mut cursor = tx.execute_simple("INSERT (:Marker {n: 3})").await.unwrap();
+    assert!(cursor.is_success().await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(http_marker_count(&client, &http).await, 1);
+}
+
 /// `--query-timeout` holds over GWP as over HTTP: a statement that runs past
 /// it fails at the timeout with GQLSTATUS 25I03, where GWP ran it to its end,
 /// and stops, so the session runs its next statement at once.

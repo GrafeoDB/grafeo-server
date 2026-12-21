@@ -29,6 +29,13 @@ pub enum ServiceError {
     #[error("{0}")]
     TransactionConflict(String),
 
+    /// A statement or commit in a transaction the server rolled back after a
+    /// write conflict: the client begins a new transaction. HTTP reports it
+    /// as 409 like [`TransactionConflict`](Self::TransactionConflict), GWP as
+    /// GQLSTATUS 25I02 (transaction in a failed state).
+    #[error("the transaction was rolled back after a write conflict: begin a new transaction")]
+    TransactionRolledBack,
+
     /// Query execution timed out.
     #[error("query execution timed out")]
     Timeout,
@@ -153,6 +160,7 @@ impl ServiceError {
             Self::Internal(m) => Self::Internal(at(m)),
             // Kinds with a fixed message keep it; the status says enough.
             other @ (Self::SessionNotFound
+            | Self::TransactionRolledBack
             | Self::Timeout
             | Self::Unauthorized
             | Self::TooManyRequests

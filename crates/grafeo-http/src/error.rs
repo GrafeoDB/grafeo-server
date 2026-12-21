@@ -98,6 +98,9 @@ impl IntoResponse for ApiError {
             ServiceError::Conflict(msg) | ServiceError::TransactionConflict(msg) => {
                 (StatusCode::CONFLICT, "conflict", Some(msg.clone()))
             }
+            ServiceError::TransactionRolledBack => {
+                (StatusCode::CONFLICT, "conflict", Some(self.0.to_string()))
+            }
             ServiceError::Timeout => (StatusCode::REQUEST_TIMEOUT, "timeout", None),
             ServiceError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized", None),
             ServiceError::TooManyRequests => {

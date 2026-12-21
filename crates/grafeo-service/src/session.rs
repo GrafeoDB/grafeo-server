@@ -11,6 +11,8 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use uuid::Uuid;
 
+use crate::error::ServiceError;
+
 /// A managed transaction session with its owning database name.
 pub struct ManagedSession {
     /// The underlying engine session with an open transaction.
@@ -34,6 +36,27 @@ pub struct ManagedSession {
     pub pending_writes: Vec<(String, grafeo_engine::database::WriteCounters)>,
     /// Writes not queued because `pending_writes` was full.
     pub pending_writes_dropped: u64,
+    /// Set when a statement conflicted and the transaction was rolled back
+    /// (see [`roll_back_after_conflict`]): its statements and its commit are
+    /// refused from then on.
+    pub rolled_back: bool,
+}
+
+/// Rolls back the open transaction of `session` when `result`, a statement's
+/// outcome in it, is a write conflict, and returns whether it did. The engine
+/// undoes only the conflicting statement, but a conflict promises the client
+/// that nothing of the transaction took effect: the writes before it must
+/// not commit with the ones after it.
+pub fn roll_back_after_conflict<T>(
+    session: &mut grafeo_engine::Session,
+    result: &Result<T, ServiceError>,
+) -> bool {
+    if !matches!(result, Err(ServiceError::TransactionConflict(_))) || !session.in_transaction() {
+        return false;
+    }
+    // A rollback that fails poisons the database; the transaction ends either way.
+    let _ = session.rollback();
+    true
 }
 
 /// Thread-safe global registry of open transaction sessions.
@@ -86,6 +109,7 @@ impl SessionRegistry {
             last_used: now,
             pending_writes: Vec::new(),
             pending_writes_dropped: 0,
+            rolled_back: false,
         }));
         self.sessions.insert(id.clone(), session);
         id

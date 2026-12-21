@@ -164,7 +164,13 @@ impl QueryService {
 
         let result = run_with_timeout(timeout, move || {
             let mut session = session_arc.lock();
+            if session.rolled_back {
+                return Err(ServiceError::TransactionRolledBack);
+            }
             let r = dispatch_query(&session.engine_session, &stmt, lang, params.as_ref());
+            if crate::session::roll_back_after_conflict(&mut session.engine_session, &r) {
+                session.rolled_back = true;
+            }
             if collect
                 && let Ok(qr) = &r
                 && qr.counters.contains_updates()
@@ -258,6 +264,9 @@ impl QueryService {
 
         let result = tokio::task::spawn_blocking(move || {
             let mut session = session_arc.lock();
+            if session.rolled_back {
+                return Err(ServiceError::TransactionRolledBack);
+            }
             session
                 .engine_session
                 .commit()
@@ -317,6 +326,9 @@ impl QueryService {
 
         let result = tokio::task::spawn_blocking(move || {
             let mut session = session_arc.lock();
+            if session.rolled_back {
+                return Ok(());
+            }
             session
                 .engine_session
                 .rollback()
@@ -870,6 +882,78 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ServiceError::SessionNotFound));
+    }
+
+    /// A write conflict rolls the whole transaction back: the writes before
+    /// it are gone, a later statement is refused, and a rollback ends it.
+    #[tokio::test]
+    async fn a_write_conflict_rolls_the_transaction_back() {
+        let s = state();
+        let execute = async |query: &str| {
+            QueryService::execute(
+                s.databases(),
+                s.metrics(),
+                "default",
+                query,
+                None,
+                None,
+                None,
+                RemotePolicy::default(),
+                None,
+            )
+            .await
+        };
+        let begin = async || {
+            QueryService::begin_tx(
+                s.databases(),
+                s.sessions(),
+                "default",
+                RemotePolicy::default(),
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+        };
+        let run = async |id: &str, query: &str| {
+            QueryService::tx_execute(
+                s.sessions(),
+                s.metrics(),
+                id,
+                300,
+                query,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+        };
+        execute("INSERT (:Acct {id: 1})").await.unwrap();
+        let tx = begin().await;
+        let writer = begin().await;
+        run(&tx, "INSERT (:Marker)").await.unwrap();
+        run(&writer, "MATCH (n:Acct) SET n.v = 1").await.unwrap();
+
+        let conflict = run(&tx, "MATCH (n:Acct) SET n.v = 2").await;
+        assert!(
+            matches!(conflict, Err(ServiceError::TransactionConflict(_))),
+            "{conflict:?}"
+        );
+        let refused = run(&tx, "INSERT (:Marker)").await;
+        assert!(
+            matches!(refused, Err(ServiceError::TransactionRolledBack)),
+            "{refused:?}"
+        );
+        QueryService::rollback(s.sessions(), &tx, 300, None)
+            .await
+            .unwrap();
+        assert!(!s.sessions().exists(&tx));
+        QueryService::commit(s.sessions(), &writer, 300, None)
+            .await
+            .unwrap();
+        let markers = execute("MATCH (n:Marker) RETURN count(n)").await.unwrap();
+        assert_eq!(markers.rows()[0][0], grafeo_common::Value::Int64(0));
     }
 
     #[tokio::test]
