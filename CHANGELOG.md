@@ -2,7 +2,7 @@
 
 All notable changes to grafeo-server, the Grafeo graph database server (HTTP, GWP and Bolt).
 
-## [0.6.4] - Unreleased
+## [0.6.4] - 2026-12-21
 
 Points and Studio release: on grafeo 0.6.4, points travel over HTTP, GWP and Bolt, a TIMESTAMP reads as a date and time on every protocol, and HTTP query responses list the statement's warnings; the Studio moves to @grafeo-db/ui 0.6.0, with the graph in 2D, 2.5D and 3D, located nodes on a map, a selection that expands and prunes what the graph shows, and typed query parameters. HTTP query parameters are now plain JSON with grafeo's tags, so a client that sent the engine's serde form (`{"Int64": 30}`) sends `30`; HTTP results write every value as grafeo's bindings do, so a client that read the TIMESTAMP text, `$datetime`, byte arrays, `{nodes, edges}` paths, the counters' `$value` or a SPARQL term as a plain value reads the tags listed under Changed. Queries that grafeo 0.6.4 refuses or answers differently are listed in its changelog, and a Studio behind a proxy that rewrites `Host` needs its public name in `--trusted-hosts` (see Security).
 
@@ -34,6 +34,7 @@ Requests that ran on 0.6.3 and now fail or answer differently.
 - **Breaking: NaN and the infinities are `$float` in HTTP results**: `{"$float": "NaN"}`, `{"$float": "Infinity"}` and `{"$float": "-Infinity"}` in place of `null`; a parameter in that form is the float.
 - **Breaking: an RDF term is `$term` in HTTP results**: `{"$term": {"type": "literal", "value": "Alix", "xml:lang": "en"}}`, the term form of SPARQL 1.1 Query Results JSON, in place of a plain value (`"Alix"`, `30`, an IRI's text); a parameter in that form is the term. The SPARQL protocol endpoint (`/db/{name}/sparql`) answers in the SPARQL results formats as before, unless asked for `application/json`.
 - **Breaking: counters give the count per replica in HTTP results**: a G-Counter is `{"$gcounter": {"<replica>": <count>}}` and a PN-Counter `{"$pncounter": {"pos": {...}, "neg": {...}}}`, as grafeo writes them; the `$value` total is gone.
+- **A new API token's `created_at` is in milliseconds**: `POST /admin/tokens` writes `2026-12-21T10:23:24.123Z`, as a backup's `created_at` reads, where it wrote nanoseconds and `+00:00`; both are RFC 3339, and tokens made before keep their value.
 
 ### Fixed
 
@@ -50,6 +51,7 @@ Requests that ran on 0.6.3 and now fail or answer differently.
 ### Security
 
 - **A browser page's write needs a trusted `Origin` host**: where a write or WebSocket from the server's own page needs a trusted `Host` (a server without credentials, or a Basic login), the host in its `Origin` must be trusted too (loopback, `--host`, an IP address or a `--trusted-hosts` name), unless `--cors-origins` lists the origin. Behind a proxy that rewrites `Host` to a trusted name, add the public name to `--trusted-hosts`; such a proxy let a DNS-rebinding page write under its own name.
+- **HTTPS prefers a post-quantum key exchange**: with `--tls-cert` and `--tls-key` the HTTP listener runs on rustls's aws-lc-rs provider and offers the hybrid `X25519MLKEM768` first, where it ran on ring, which rustls 0.23.48 deprecated for lacking post-quantum algorithms. A client without ML-KEM gets a classical key exchange, as before.
 - **A server without credentials refuses a request that names no host**: an HTTP/1.0 request with neither `Host` nor an authority gets 403 `untrusted_host` (`/health` and `/ready` aside), and the Studio's pages answer only on trusted names, as the API does. Both were answered under any name.
 
 ### Dependencies
@@ -58,6 +60,7 @@ Requests that ran on 0.6.3 and now fail or answer differently.
 - **gwp 0.5.2** (requires `0.5.2`, from 0.5.0): GQLSTATUS `08I01` for an unavailable database and `25I03` for a timeout.
 - **boltr 0.5** (requires `0.5`, from 0.4): Bolt 5.6 and 5.7, a FAILURE's `gql_status`, and Neo4j's status codes as constants.
 - **@grafeo-db/ui 0.6.0** (Studio, from 0.2.1): the Studio's forms, selects and dialogs are the package's parts on UI SDK, its graphs are laid out by kosmeo 0.4 in place of ForceAtlas2, and a confirmation is an alert dialog that only its answer or Escape closes. `client/dist` grows from about 1 MB to 3.9 MB; kosmeo's WebAssembly layout engine (1.2 MB) loads only when a graph is drawn, and the 3D view (0.6 MB) only in 3D.
+- **sysinfo 0.40 and rustls 0.23.49** (from 0.39 and 0.23.46), with the other dependencies updated: the Studio's build tools take cross-spawn 7.1.2 and minimatch 11.0.20, which closes 4 advisories in tools that never reach `client/dist`, and `cargo audit` finds no vulnerability.
 
 ## [0.6.3] - 2026-11-15
 
