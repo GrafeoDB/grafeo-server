@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, statSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, expect, type Page } from "@playwright/test";
@@ -588,8 +588,8 @@ test("the third-party notices are served beside the font licences", async ({ pag
 });
 
 test("a backup downloads on a plain-HTTP LAN address behind Basic auth", async ({ browser }) => {
-  // The download is a navigation, which carries neither fetch metadata nor the Studio's marker: it works only where
-  // the browser sends the login it holds for the server without a new challenge.
+  // The download goes through fetch with the Studio's marker, whose refusal carries the Basic challenge the browser
+  // answers with the login it holds. A link's navigation carried neither, and WebKit's download failed (Unauthorized).
   const lan = Object.values(networkInterfaces())
     .flat()
     .find((a) => a?.family === "IPv4" && !a.internal)?.address;
@@ -603,9 +603,28 @@ test("a backup downloads on a plain-HTTP LAN address behind Basic auth", async (
   await page.getByRole("dialog", { name: "Back up default" }).getByRole("button", { name: "Back up now" }).click();
   const table = page.getByRole("table", { name: "Backups" });
   const downloaded = page.waitForEvent("download");
-  await table.getByRole("link", { name: "Download" }).first().click();
+  // A link still, reached and followed by keyboard
+  await table.getByRole("link", { name: "Download" }).first().focus();
+  await page.keyboard.press("Enter");
   const download = await downloaded;
   expect(await download.failure()).toBeNull();
   expect(download.suggestedFilename()).toMatch(/\.grafeo$/);
+  expect(statSync(await download.path()).size).toBeGreaterThan(0);
   await context.close();
+});
+
+test("a backup downloads on a token-only server", async ({ page }) => {
+  // A token goes only with the Studio's own calls; a plain link could never carry it.
+  await startPersistent({ kind: "token", token: "e2e-token" });
+  await page.goto(`${server!.base}/studio/databases/default`);
+  await page.getByLabel("API token").fill("e2e-token");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("button", { name: "Back up now" }).click();
+  await page.getByRole("dialog", { name: "Back up default" }).getByRole("button", { name: "Back up now" }).click();
+  const downloaded = page.waitForEvent("download");
+  await page.getByRole("table", { name: "Backups" }).getByRole("link", { name: "Download" }).first().click();
+  const download = await downloaded;
+  expect(await download.failure()).toBeNull();
+  expect(download.suggestedFilename()).toMatch(/\.grafeo$/);
+  expect(statSync(await download.path()).size).toBeGreaterThan(0);
 });

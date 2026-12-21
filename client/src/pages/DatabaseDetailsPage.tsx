@@ -195,10 +195,15 @@ function DatabaseDetails({ name }: { name: string }) {
       label: "Actions",
       render: (b) => (
         <span className="st-row-actions">
+          {/* A link, as a download is; the click fetches the file with the API calls' headers */}
           <a
             className="gu-button gu-button-ghost gu-button-sm"
             href={api.backup.downloadUrl(name, b.filename)}
             download={b.filename}
+            onClick={(e) => {
+              e.preventDefault();
+              api.backup.download(name, b.filename).catch(failed);
+            }}
           >
             Download
           </a>

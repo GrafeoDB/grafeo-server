@@ -319,6 +319,25 @@ export const api = {
 
     downloadUrl: (db: string, filename: string) =>
       `/admin/${encodeURIComponent(db)}/backups/download/${encodeURIComponent(filename)}`,
+
+    /**
+     * Saves a backup file through fetch, so it goes out with the API calls' headers (a token, the Studio's marker that
+     * earns the Basic challenge); a plain link's navigation carries neither.
+     */
+    download: async (db: string, filename: string) => {
+      // shortcut: the whole file is held in memory as a blob before it is saved, which a backup of a few hundred MB
+      // strains; when backups grow that large, stream it (a short-lived download URL the server signs) instead.
+      const blob = await (await call(api.backup.downloadUrl(db, filename))).blob();
+      const href = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = href;
+      link.download = filename;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      // The browser reads the blob after this task; revoked at once, the download could fail.
+      setTimeout(() => URL.revokeObjectURL(href), 0);
+    },
   },
 
   tokens: {
