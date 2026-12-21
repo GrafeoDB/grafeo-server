@@ -10848,3 +10848,65 @@ async fn bolt_points_and_timestamps_round_trip() {
     );
     session.close().await.unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// A query past its timeout: 504, and the engine stops it
+// ---------------------------------------------------------------------------
+
+const PAST_ONE_SECOND: &str = "FOR x IN range(1, 300000000) FILTER x % 7 = 99 RETURN count(x) AS c";
+
+#[tokio::test]
+async fn a_query_past_its_timeout_is_a_504() {
+    let base = spawn_server().await;
+    let started = std::time::Instant::now();
+    let resp = Client::new()
+        .post(format!("{base}/query"))
+        .json(&json!({"query": PAST_ONE_SECOND, "timeout_ms": 1000}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 504);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"], "timeout");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn a_transaction_statement_past_its_timeout_stops_and_frees_the_transaction() {
+    let base = spawn_server().await;
+    let client = Client::new();
+    let body: Value = client
+        .post(format!("{base}/tx/begin"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = body["session_id"].as_str().unwrap().to_string();
+
+    let resp = client
+        .post(format!("{base}/tx/query"))
+        .header("X-Session-Id", &session_id)
+        .json(&json!({"query": PAST_ONE_SECOND, "timeout_ms": 1000}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 504);
+
+    // The next statement waits for the session the timed-out one held: at once only if the engine stopped it.
+    let started = std::time::Instant::now();
+    let resp = client
+        .post(format!("{base}/tx/query"))
+        .header("X-Session-Id", &session_id)
+        .json(&json!({"query": "RETURN 1 AS one"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the timed-out statement stopped, took {:?}",
+        started.elapsed()
+    );
+}

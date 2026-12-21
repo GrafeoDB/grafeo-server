@@ -74,7 +74,9 @@ impl QueryService {
 
         let result = run_with_timeout(timeout, move || {
             let db = entry.db();
-            let session = remote_session(&db, identity, policy);
+            let mut session = remote_session(&db, identity, policy);
+            // The engine stops the query at the caller's deadline; without it, a query the caller gave up on runs on.
+            session.set_query_timeout(timeout);
             let r = dispatch_query(&session, &stmt, lang, params.as_ref());
             if let (Some(audit), Ok(qr)) = (&audit, &r)
                 && qr.counters.contains_updates()
@@ -167,6 +169,7 @@ impl QueryService {
             if session.rolled_back {
                 return Err(ServiceError::TransactionRolledBack);
             }
+            session.engine_session.set_query_timeout(timeout);
             let r = dispatch_query(&session.engine_session, &stmt, lang, params.as_ref());
             if crate::session::roll_back_after_conflict(&mut session.engine_session, &r) {
                 session.rolled_back = true;
@@ -412,7 +415,10 @@ impl QueryService {
 
             let mut results: Vec<QueryResult> = Vec::with_capacity(queries.len());
 
+            let started = std::time::Instant::now();
             for (idx, (item, lang)) in queries.iter().zip(batch_languages).enumerate() {
+                // Each statement gets what is left of the batch's timeout, so the engine stops at its deadline.
+                session.set_query_timeout(timeout.map(|t| t.saturating_sub(started.elapsed())));
                 match dispatch_query(&session, &item.statement, lang, item.params.as_ref()) {
                     Ok(qr) => results.push(qr),
                     Err(e) => {
