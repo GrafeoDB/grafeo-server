@@ -83,14 +83,14 @@ pub async fn readiness(State(state): State<AppState>) -> impl IntoResponse {
 pub async fn system_resources(State(state): State<AppState>) -> impl IntoResponse {
     use sysinfo::System;
 
-    let sys = System::new_all();
-    let total_memory_bytes = sys.total_memory();
+    // 0 where sysinfo cannot read the system (unsupported platform or an IO error).
+    let total_memory_bytes = System::new_all().map_or(0, |sys| sys.total_memory());
     let allocated_memory_bytes = state.databases().total_allocated_memory() as u64;
     let max_available = total_memory_bytes.saturating_mul(80) / 100;
     let available_memory_bytes = max_available.saturating_sub(allocated_memory_bytes);
 
     let available_disk_bytes = state.databases().data_dir().and_then(|dir| {
-        let disks = sysinfo::Disks::new_with_refreshed_list();
+        let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
         let dir_canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         disks
             .iter()
