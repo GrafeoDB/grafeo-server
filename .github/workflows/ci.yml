@@ -193,7 +193,9 @@ jobs:
           cache: npm
           cache-dependency-path: client/package-lock.json
       - run: npm ci
-      - run: npx tsc --noEmit
+      # tsconfig.json only lists the two projects, so each is checked by name
+      - run: npx tsc --noEmit -p tsconfig.app.json
+      - run: npx tsc --noEmit -p tsconfig.node.json
       - run: npm run lint
 
   build-client:
