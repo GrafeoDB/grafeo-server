@@ -17,8 +17,9 @@ use tokio_rustls::TlsAcceptor;
 
 /// Loads TLS certificate chain and private key from PEM files.
 pub fn load_rustls_config(cert_path: &str, key_path: &str) -> Result<ServerConfig, String> {
-    // Install ring as the default crypto provider (idempotent).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // aws-lc-rs, rustls's default provider, with post-quantum key exchange; also the process default (idempotent).
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let _ = provider.clone().install_default();
 
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
         .map_err(|e| format!("cannot open TLS cert '{cert_path}': {e}"))?
@@ -31,7 +32,9 @@ pub fn load_rustls_config(cert_path: &str, key_path: &str) -> Result<ServerConfi
     let key = PrivateKeyDer::from_pem_file(key_path)
         .map_err(|e| format!("cannot read TLS key '{key_path}': {e}"))?;
 
-    ServerConfig::builder()
+    ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS configuration error: {e}"))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("TLS configuration error: {e}"))
