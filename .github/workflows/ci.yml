@@ -305,7 +305,8 @@ jobs:
         working-directory: client
         env:
           GRAFEO_SERVER_BIN: ${{ github.workspace }}/target/debug/grafeo-server
-        run: npx playwright test
+        # Firefox runs headed on CI (see playwright.config.ts), in a virtual display
+        run: xvfb-run -a npx playwright test
 
       - name: Upload the report on failure
         if: failure()
