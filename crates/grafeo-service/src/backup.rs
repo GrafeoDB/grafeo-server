@@ -1405,7 +1405,7 @@ fn segment_to_entry(seg: BackupSegment, database: String) -> types::BackupEntry 
     }
 }
 
-fn millis_to_iso(ms: u64) -> String {
+pub(crate) fn millis_to_iso(ms: u64) -> String {
     let secs = ms / 1000;
     let millis = ms % 1000;
     let days = secs / 86400;
