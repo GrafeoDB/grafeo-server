@@ -188,6 +188,24 @@ test("databases made elsewhere show when the Studio is looked at again", async (
   await expect(page.getByRole("table", { name: "Databases" }).getByText("made-later")).toBeVisible();
 });
 
+test("a database made with a name alone on a persistent server is persistent", async ({ page }) => {
+  await startPersistent();
+  await open(page, "/studio/databases");
+  await page.getByRole("button", { name: "New database" }).click();
+  const dialog = page.getByRole("dialog", { name: "New database" });
+  await dialog.getByText("More options").click();
+  // In memory stays a choice
+  const mode = dialog.getByRole("combobox", { name: "Mode" });
+  await expect(mode).toHaveText(/Persistent/);
+  await expect(mode).toBeEnabled();
+  await expect(dialog.getByRole("checkbox", { name: "Write-ahead log" })).toBeChecked();
+  await dialog.getByLabel("Name").fill("hooli");
+  await dialog.getByRole("button", { name: "Create database" }).click();
+  await expect(page.getByRole("heading", { name: /hooli/, level: 1 })).toContainText("Persistent");
+  const info = await (await page.request.get(`${server!.base}/db/hooli`)).json();
+  expect(info.storage_mode).toBe("persistent");
+});
+
 test("remembers the theme across a reload", async ({ page }) => {
   await open(page);
   const theme = () => page.evaluate(() => document.documentElement.dataset.theme);

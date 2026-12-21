@@ -1154,6 +1154,57 @@ async fn system_resources_endpoint() {
     assert!(defaults["memory_limit_bytes"].as_u64().unwrap() > 0);
     assert_eq!(defaults["backward_edges"], true);
     assert!(defaults["threads"].as_u64().unwrap() > 0);
+    assert_eq!(defaults["storage_mode"], "InMemory");
+    assert_eq!(defaults["wal_enabled"], false);
+}
+
+/// On a server with a data directory a new database is persistent unless
+/// asked otherwise: the Studio's New database dialog sends these defaults
+/// as they are.
+#[tokio::test]
+async fn a_persistent_server_defaults_new_databases_to_persistent() {
+    let (base, _data, _backups) = spawn_server_with_backup().await;
+    let client = Client::new();
+    let body: Value = client
+        .get(format!("{base}/system/resources"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let defaults = &body["defaults"];
+    assert_eq!(defaults["storage_mode"], "Persistent", "{body}");
+    assert_eq!(defaults["wal_enabled"], true, "{body}");
+
+    let resp = client
+        .post(format!("{base}/db"))
+        .json(&json!({
+            "name": "kept",
+            "database_type": "Lpg",
+            "storage_mode": defaults["storage_mode"],
+            "options": {
+                "memory_limit_bytes": defaults["memory_limit_bytes"],
+                "wal_enabled": defaults["wal_enabled"],
+                "wal_durability": defaults["wal_durability"],
+                "backward_edges": defaults["backward_edges"],
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let info: Value = client
+        .get(format!("{base}/db/kept"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["storage_mode"], "persistent", "{info}");
+    assert_eq!(info["persistent"], true, "{info}");
+    assert_eq!(info["wal_enabled"], true, "{info}");
 }
 
 #[tokio::test]

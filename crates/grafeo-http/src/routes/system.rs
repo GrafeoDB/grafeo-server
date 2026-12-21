@@ -101,6 +101,8 @@ pub async fn system_resources(State(state): State<AppState>) -> impl IntoRespons
             .map(|d| d.available_space())
     });
 
+    // A server with a data directory makes a persistent database by default,
+    // with its write-ahead log on.
     let persistent_available = state.databases().data_dir().is_some();
 
     // Available types are determined by the server features passed through AppState.
@@ -131,8 +133,13 @@ pub async fn system_resources(State(state): State<AppState>) -> impl IntoRespons
         available_types,
         defaults: ResourceDefaults {
             memory_limit_bytes: 512 * 1024 * 1024,
-            storage_mode: "InMemory".to_string(),
-            wal_enabled: false,
+            storage_mode: if persistent_available {
+                "Persistent"
+            } else {
+                "InMemory"
+            }
+            .to_string(),
+            wal_enabled: persistent_available,
             wal_durability: "batch".to_string(),
             backward_edges: true,
             threads: num_cpus,

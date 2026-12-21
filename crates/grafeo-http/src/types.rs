@@ -149,9 +149,10 @@ pub struct SystemResources {
 pub struct ResourceDefaults {
     /// Default memory limit in bytes (512 MB).
     pub memory_limit_bytes: u64,
-    /// Default storage mode.
+    /// Default storage mode: `Persistent` on a server with a data directory,
+    /// else `InMemory`.
     pub storage_mode: String,
-    /// Default WAL enabled state.
+    /// Default WAL enabled state: on with persistent storage.
     pub wal_enabled: bool,
     /// Default WAL durability mode.
     pub wal_durability: String,
