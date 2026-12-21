@@ -123,7 +123,8 @@ impl GrafeoBackend {
         return false;
     }
 
-    /// Sets the address to advertise in ROUTE responses.
+    /// Sets the address to advertise in ROUTE responses. An unspecified
+    /// address (`0.0.0.0`, `::`) advertises the address each driver dialed.
     #[must_use]
     pub fn with_advertise_addr(mut self, addr: SocketAddr) -> Self {
         self.advertise_addr = Some(addr);
@@ -503,13 +504,22 @@ impl BoltBackend for GrafeoBackend {
 
     async fn route(
         &self,
-        _routing_context: &BoltDict,
+        routing_context: &BoltDict,
         _bookmarks: &[String],
         db: Option<&str>,
     ) -> Result<RoutingTable, BoltError> {
-        let addr = self
-            .advertise_addr
-            .map_or_else(|| "localhost:7687".to_string(), |a| a.to_string());
+        let addr = match self.advertise_addr {
+            Some(addr) if !addr.ip().is_unspecified() => addr.to_string(),
+            // Bound to every interface (0.0.0.0 in Docker): no driver can dial
+            // that, but the address it dialed (`routing.address`) reached us.
+            bound => routing_context
+                .get("address")
+                .and_then(|v| v.as_str())
+                .map_or_else(
+                    || format!("localhost:{}", bound.map_or(7687, |a| a.port())),
+                    str::to_owned,
+                ),
+        };
 
         let db_name = db.unwrap_or("default").to_string();
 

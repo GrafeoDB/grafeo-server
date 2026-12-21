@@ -6350,6 +6350,94 @@ async fn bolt_route_returns_routing_table() {
     session.close().await.unwrap();
 }
 
+/// The addresses of every role in the routing table ROUTE answers with, for
+/// a driver that says it dialed `dialed`.
+#[cfg(feature = "bolt")]
+async fn routed_addresses(bolt_addr: SocketAddr, dialed: Option<&str>) -> Vec<String> {
+    use boltr::types::{BoltDict, BoltValue};
+    let mut session = boltr::client::BoltSession::connect(bolt_addr)
+        .await
+        .unwrap();
+    let routing: BoltDict = dialed
+        .map(|address| {
+            (
+                "address".to_string(),
+                BoltValue::String(address.to_string()),
+            )
+        })
+        .into_iter()
+        .collect();
+    let conn = session.connection();
+    conn.send(&boltr::message::request::ClientMessage::Route {
+        routing,
+        bookmarks: vec![],
+        extra: BoltDict::new(),
+    })
+    .await
+    .unwrap();
+    let boltr::message::response::ServerMessage::Success { metadata } = conn.recv().await.unwrap()
+    else {
+        panic!("expected SUCCESS after ROUTE");
+    };
+    let Some(BoltValue::Dict(rt)) = metadata.get("rt") else {
+        panic!("no routing table in {metadata:?}");
+    };
+    let Some(BoltValue::List(servers)) = rt.get("servers") else {
+        panic!("no servers in {rt:?}");
+    };
+    let mut addresses = Vec::new();
+    for server in servers {
+        let BoltValue::Dict(server) = server else {
+            panic!("a server is a dict: {server:?}");
+        };
+        let Some(BoltValue::List(list)) = server.get("addresses") else {
+            panic!("no addresses in {server:?}");
+        };
+        addresses.extend(list.iter().filter_map(|a| a.as_str().map(str::to_owned)));
+    }
+    session.close().await.unwrap();
+    addresses
+}
+
+/// Bound to every interface (the Docker images bind 0.0.0.0), ROUTE answers
+/// with the address the driver dialed: it used to answer `0.0.0.0:7687`, so
+/// `neo4j://` drivers found no server to write to. A specific bind address
+/// is still the one advertised.
+#[cfg(feature = "bolt")]
+#[tokio::test]
+async fn bolt_route_advertises_a_reachable_address() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    drop(listener);
+    // As main.rs wires a `--host 0.0.0.0` server; the test listens on loopback.
+    let unspecified = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), addr.port());
+    let backend =
+        grafeo_boltr::GrafeoBackend::new(grafeo_service::ServiceState::new_in_memory(300))
+            .with_advertise_addr(unspecified);
+    tokio::spawn(async move {
+        grafeo_boltr::serve(backend, addr, grafeo_boltr::BoltrOptions::default())
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let dialed = format!("localhost:{}", addr.port());
+    for addresses in [
+        routed_addresses(addr, Some(&dialed)).await,
+        routed_addresses(addr, None).await,
+    ] {
+        assert_eq!(addresses.len(), 3, "{addresses:?}");
+        assert!(addresses.iter().all(|a| *a == dialed), "{addresses:?}");
+    }
+
+    let (_http, bolt_addr) = spawn_server_with_bolt().await;
+    let addresses = routed_addresses(bolt_addr, Some("elsewhere:7687")).await;
+    assert!(
+        addresses.iter().all(|a| *a == bolt_addr.to_string()),
+        "{addresses:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Backup & Restore
 // ---------------------------------------------------------------------------
