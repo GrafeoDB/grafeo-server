@@ -11264,6 +11264,50 @@ async fn a_transaction_statement_past_its_timeout_stops_and_frees_the_transactio
     );
 }
 
+/// A transaction statement that waited for the session past its timeout does
+/// not run: its caller had a 504, so its write must not land in the
+/// transaction. It ran once the session was free, with a fresh deadline.
+#[tokio::test]
+async fn a_statement_that_waited_past_its_timeout_does_not_run() {
+    let base = spawn_server().await;
+    let client = Client::new();
+    let body: Value = client
+        .post(format!("{base}/tx/begin"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = body["session_id"].as_str().unwrap().to_string();
+    let statement = |query: &str, timeout_ms: u64| {
+        client
+            .post(format!("{base}/tx/query"))
+            .header("X-Session-Id", &session_id)
+            .json(&json!({"query": query, "timeout_ms": timeout_ms}))
+            .send()
+    };
+
+    // The slow statement holds the session for a second; the late one waits for it past its own 300 ms.
+    let late = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        statement("INSERT (:Late)", 300).await
+    };
+    let (slow, late) = tokio::join!(statement(PAST_ONE_SECOND, 1000), late);
+    assert_eq!(slow.unwrap().status(), 504);
+    assert_eq!(late.unwrap().status(), 504);
+
+    // By now the late statement has had the session, and done nothing with it.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let body: Value = statement("MATCH (n:Late) RETURN count(n) AS c", 5000)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["rows"][0][0], 0, "{body}");
+}
+
 /// A zoned datetime reaches a driver as its instant: Bolt 5 counts DateTime
 /// seconds in UTC, so 10:30+05:30 is 05:00 UTC. They used to be the local
 /// wall clock, which drivers showed as 16:00+05:30.

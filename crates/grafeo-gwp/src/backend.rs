@@ -22,7 +22,7 @@ use uuid::Uuid;
 use grafeo_service::ServiceState;
 use grafeo_service::admin::AdminService;
 use grafeo_service::error::ServiceError;
-use grafeo_service::query::{QueryService, run_with_timeout};
+use grafeo_service::query::{QueryService, run_with_timeout, time_left};
 use grafeo_service::search::SearchService;
 use grafeo_service::session::roll_back_after_conflict;
 
@@ -540,11 +540,16 @@ impl GqlBackend for GrafeoBackend {
         let params = convert_params(parameters);
 
         let timeout = self.state.effective_timeout(None);
+        let deadline = timeout.map(|t| std::time::Instant::now() + t);
         let result = run_with_timeout(timeout, move || {
             let mut session = session_arc.lock();
             if session.rolled_back {
                 return Err(ServiceError::TransactionRolledBack);
             }
+            // The time spent waiting for the session counts: a statement that got it too late does not run.
+            session
+                .engine_session
+                .set_query_timeout(time_left(deadline)?);
             let result = if let Some(ref lang) = session.language {
                 // Language override set via Configure, route through dispatch
                 let params_opt = if params.is_empty() {

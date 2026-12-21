@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use grafeo_service::ServiceState;
 use grafeo_service::error::ServiceError;
-use grafeo_service::query::{QueryService, run_with_timeout};
+use grafeo_service::query::{QueryService, run_with_timeout, time_left};
 
 use crate::encode::{convert_params, grafeo_to_bolt};
 
@@ -358,13 +358,14 @@ impl BoltBackend for GrafeoBackend {
         // own default), so a timed-out statement stops rather than holding
         // the session until it ends.
         let timeout = self.state.effective_timeout(None);
+        let deadline = timeout.map(|t| std::time::Instant::now() + t);
         let result = run_with_timeout(timeout, move || {
             let mut session = session_arc.lock();
             let engine = session
                 .engine_session
                 .as_mut()
                 .ok_or(ServiceError::Unauthorized)?;
-            engine.set_query_timeout(timeout);
+            engine.set_query_timeout(time_left(deadline)?);
             let params_opt = if params.is_empty() {
                 None
             } else {

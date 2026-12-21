@@ -6,7 +6,7 @@
 //! handling, and metrics recording across all protocols.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use grafeo_engine::auth::Identity;
 use grafeo_engine::database::QueryResult;
@@ -72,11 +72,12 @@ impl QueryService {
         let stmt = statement.to_owned();
         let audit_db = db_name.to_owned();
 
+        let deadline = timeout.map(|t| Instant::now() + t);
         let result = run_with_timeout(timeout, move || {
             let db = entry.db();
             let mut session = remote_session(&db, identity, policy);
             // The engine stops the query at the caller's deadline; without it, a query the caller gave up on runs on.
-            session.set_query_timeout(timeout);
+            session.set_query_timeout(time_left(deadline)?);
             let r = dispatch_query(&session, &stmt, lang, params.as_ref());
             if let (Some(audit), Ok(qr)) = (&audit, &r)
                 && qr.counters.contains_updates()
@@ -149,9 +150,12 @@ impl QueryService {
         caller_token_id: Option<&str>,
         audit: Option<AuditRef>,
     ) -> Result<QueryResult, ServiceError> {
+        // Looked up without its lock: a statement still running holds it, and
+        // the wait belongs off the async runtime, inside the timeout.
         let session_arc = sessions
-            .get(session_id, ttl_secs, caller_token_id)
+            .lookup(session_id)
             .ok_or(ServiceError::SessionNotFound)?;
+        let caller = caller_token_id.map(str::to_owned);
 
         let lang = determine_language(language)?;
         let stmt = statement.to_owned();
@@ -164,12 +168,19 @@ impl QueryService {
             .as_ref()
             .is_some_and(|a| a.logger.data_changes_enabled());
 
+        let deadline = timeout.map(|t| Instant::now() + t);
         let result = run_with_timeout(timeout, move || {
             let mut session = session_arc.lock();
+            if !session.admit(ttl_secs, caller.as_deref()) {
+                return Err(ServiceError::SessionNotFound);
+            }
             if session.rolled_back {
                 return Err(ServiceError::TransactionRolledBack);
             }
-            session.engine_session.set_query_timeout(timeout);
+            // The time spent waiting for the session counts: a statement that got it too late does not run.
+            session
+                .engine_session
+                .set_query_timeout(time_left(deadline)?);
             let r = dispatch_query(&session.engine_session, &stmt, lang, params.as_ref());
             if crate::session::roll_back_after_conflict(&mut session.engine_session, &r) {
                 session.rolled_back = true;
@@ -406,6 +417,7 @@ impl QueryService {
         });
         let audit_db = db_name.to_owned();
 
+        let deadline = timeout.map(|t| Instant::now() + t);
         let results = run_with_timeout(timeout, move || {
             let db = entry.db();
             let mut session = remote_session(&db, identity, policy);
@@ -415,11 +427,13 @@ impl QueryService {
 
             let mut results: Vec<QueryResult> = Vec::with_capacity(queries.len());
 
-            let started = std::time::Instant::now();
             for (idx, (item, lang)) in queries.iter().zip(batch_languages).enumerate() {
                 // Each statement gets what is left of the batch's timeout, so the engine stops at its deadline.
-                session.set_query_timeout(timeout.map(|t| t.saturating_sub(started.elapsed())));
-                match dispatch_query(&session, &item.statement, lang, item.params.as_ref()) {
+                let result = time_left(deadline).and_then(|left| {
+                    session.set_query_timeout(left);
+                    dispatch_query(&session, &item.statement, lang, item.params.as_ref())
+                });
+                match result {
                     Ok(qr) => results.push(qr),
                     Err(e) => {
                         let _ = session.rollback();
@@ -430,11 +444,15 @@ impl QueryService {
                 }
             }
 
+            // Past the deadline the caller has its timeout answer, so the batch must not commit.
+            if let Err(e) = time_left(deadline) {
+                let _ = session.rollback();
+                return Err(e);
+            }
             session.commit().map_err(ServiceError::from_engine)?;
 
             // Audit the writes inside the blocking task, after the commit: a
-            // batch that commits after the caller's timeout is still logged,
-            // and a rolled-back one never is.
+            // rolled-back batch is never logged.
             if let (Some(audit), Some(statements)) = (&audit, &audit_statements) {
                 for (idx, qr) in results.iter().enumerate() {
                     if qr.counters.contains_updates() {
@@ -579,6 +597,16 @@ fn dispatch_query(
 // ---------------------------------------------------------------------------
 // Timeout + spawn_blocking
 // ---------------------------------------------------------------------------
+
+/// What is left before `deadline`, as the engine's query timeout (`None`: no
+/// deadline). Past it the caller has had its timeout answer, so a statement
+/// that waited that long for a thread or its session is refused before it starts.
+pub fn time_left(deadline: Option<Instant>) -> Result<Option<Duration>, ServiceError> {
+    match deadline.map(|d| d.saturating_duration_since(Instant::now())) {
+        Some(left) if left.is_zero() => Err(ServiceError::Timeout),
+        left => Ok(left),
+    }
+}
 
 /// Run a blocking operation with optional timeout.
 ///
@@ -1299,6 +1327,17 @@ mod tests {
     // -----------------------------------------------------------------------
     // run_with_timeout
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_passed_deadline_leaves_no_time() {
+        assert!(matches!(time_left(None), Ok(None)));
+        let left = time_left(Some(Instant::now() + Duration::from_secs(60))).unwrap();
+        assert!(left.is_some_and(|l| l > Duration::from_secs(50)));
+        assert!(matches!(
+            time_left(Some(Instant::now())),
+            Err(ServiceError::Timeout)
+        ));
+    }
 
     #[tokio::test]
     async fn run_with_timeout_no_timeout() {
