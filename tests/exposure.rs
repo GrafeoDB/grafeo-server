@@ -311,6 +311,56 @@ fn an_empty_variable_asks_for_no_other_flag() {
     assert!(text.contains("--allow-unauthenticated"), "{text}");
 }
 
+/// A stop ends at the shutdown timeout, and a second for the databases, while
+/// a query still runs: the runtime waited for the query without a limit, so
+/// `docker stop` ended in a kill.
+#[cfg(unix)]
+#[test]
+fn a_stop_does_not_wait_for_a_running_query() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = server()
+        .args(["--port", &port.to_string(), "--shutdown-timeout", "1"])
+        .args(["--query-timeout", "0", "--log-level", "error"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stream = (0..100)
+        .find_map(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            std::net::TcpStream::connect(("127.0.0.1", port)).ok()
+        })
+        .expect("the server listens");
+    // Runs well past the timeout (over 29 s in a debug build)
+    let body = r#"{"query":"FOR x IN range(1, 300000000) FILTER x % 7 = 99 RETURN count(x) AS c"}"#;
+    write!(
+        stream,
+        "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+
+    let stopped = Instant::now();
+    std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status}");
+    assert!(
+        stopped.elapsed() < Duration::from_secs(5),
+        "the stop took {:?}",
+        stopped.elapsed()
+    );
+}
+
 /// A log level the filter cannot read is refused with a message; the logger it
 /// built dropped every line, so the server exited 2 without a word.
 #[test]

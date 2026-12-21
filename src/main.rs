@@ -13,10 +13,21 @@ use grafeo_service::types::EnabledFeatures;
 use grafeo_service::{ServiceConfig, ServiceState};
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let config = Config::parse();
+    let shutdown_timeout = config.shutdown_timeout;
+    let runtime = tokio::runtime::Runtime::new().expect("failed to start the async runtime");
+    let code = runtime.block_on(run(config));
+    // A query still running holds its database open: the stop waits for it until
+    // the shutdown timeout, then a second for the databases to persist, and no
+    // longer (docker kills at 10 s).
+    runtime
+        .shutdown_timeout(stop_time_left(shutdown_timeout).max(std::time::Duration::from_secs(1)));
+    std::process::exit(code);
+}
 
+/// Runs the server until it stops; the exit code.
+async fn run(config: Config) -> i32 {
     // RUST_LOG takes the place of --log-level when set; a bad --log-level is refused
     // here, since the logger it would build drops every line, the error too.
     let env_filter = match EnvFilter::try_from_default_env() {
@@ -135,6 +146,18 @@ async fn main() {
         "Grafeo Server starting",
     );
 
+    // Open transactions roll back as soon as a stop is asked for: no client can
+    // commit them once the listener closes. One with a request running goes
+    // when that request ends.
+    #[cfg(feature = "http")]
+    {
+        let open = service.clone();
+        tokio::spawn(async move {
+            stop_requested().await;
+            close_sessions(&open);
+        });
+    }
+
     // Spawn session + rate-limiter cleanup task
     let cleanup_state = service.clone();
     tokio::spawn(async move {
@@ -197,14 +220,13 @@ async fn main() {
         tracing::info!("Shutdown signal received");
 
         #[cfg(feature = "gwp")]
-        gwp_handle.await.ok();
+        join_listener("GWP", gwp_handle, config.shutdown_timeout).await;
         #[cfg(feature = "bolt")]
-        bolt_handle.await.ok();
+        join_listener("Bolt", bolt_handle, config.shutdown_timeout).await;
 
         shutdown_audit(&service);
         tracing::info!("Grafeo Server shut down");
-        exit_if_a_listener_failed();
-        return;
+        exit_code()
     }
 
     // -----------------------------------------------------------------
@@ -291,11 +313,30 @@ async fn main() {
                     "cannot listen on {addr}: {e}; is another server using port {}? Pick another with --port",
                     addr.port()
                 );
-                std::process::exit(1);
+                return 1;
             }
         };
         // The address bound, so the ready line names the port `--port 0` got.
         let addr = listener.local_addr().unwrap_or(addr);
+
+        // Before GWP and Bolt start, which read the same certificate.
+        #[cfg(feature = "tls")]
+        let tls_config = match config
+            .tls_enabled()
+            .then(|| {
+                grafeo_http::tls::load_rustls_config(
+                    config.tls_cert.as_deref().unwrap_or_default(),
+                    config.tls_key.as_deref().unwrap_or_default(),
+                )
+            })
+            .transpose()
+        {
+            Ok(tls_config) => tls_config,
+            Err(e) => {
+                tracing::error!("{e}");
+                return 1;
+            }
+        };
 
         // GWP alongside HTTP, when asked for with --gwp
         #[cfg(feature = "gwp")]
@@ -330,72 +371,40 @@ async fn main() {
             })
         });
 
-        #[cfg(feature = "tls")]
-        if config.tls_enabled() {
-            let tls_config = match grafeo_http::tls::load_rustls_config(
-                config.tls_cert.as_deref().unwrap_or_default(),
-                config.tls_key.as_deref().unwrap_or_default(),
-            ) {
-                Ok(tls_config) => tls_config,
-                Err(e) => {
-                    tracing::error!("{e}");
-                    std::process::exit(1);
-                }
-            };
-
-            log_ready(&config, addr, scheme);
-
-            within_shutdown_timeout(
-                grafeo_http::tls::serve_tls(listener, tls_config, app, shutdown_signal()),
-                config.shutdown_timeout,
-            )
-            .await;
-
-            close_sessions(&service);
-
-            #[cfg(feature = "gwp")]
-            if let Some(handle) = gwp_handle {
-                handle.await.ok();
-            }
-            #[cfg(feature = "bolt")]
-            if let Some(handle) = bolt_handle {
-                handle.await.ok();
-            }
-
-            shutdown_audit(&service);
-            tracing::info!("Grafeo Server shut down");
-            exit_if_a_listener_failed();
-            return;
-        }
-
         log_ready(&config, addr, scheme);
 
-        within_shutdown_timeout(
-            grafeo_http::serve(listener, app, shutdown_signal()),
-            config.shutdown_timeout,
-        )
-        .await;
-
-        close_sessions(&service);
+        #[cfg(feature = "tls")]
+        let server = async move {
+            match tls_config {
+                Some(tls_config) => {
+                    grafeo_http::tls::serve_tls(listener, tls_config, app, shutdown_signal()).await;
+                }
+                None => grafeo_http::serve(listener, app, shutdown_signal()).await,
+            }
+        };
+        #[cfg(not(feature = "tls"))]
+        let server = grafeo_http::serve(listener, app, shutdown_signal());
+        within_shutdown_timeout(server, config.shutdown_timeout).await;
 
         #[cfg(feature = "gwp")]
         if let Some(handle) = gwp_handle {
-            handle.await.ok();
+            join_listener("GWP", handle, config.shutdown_timeout).await;
         }
         #[cfg(feature = "bolt")]
         if let Some(handle) = bolt_handle {
-            handle.await.ok();
+            join_listener("Bolt", handle, config.shutdown_timeout).await;
         }
 
         shutdown_audit(&service);
         tracing::info!("Grafeo Server shut down");
-        exit_if_a_listener_failed();
+        exit_code()
     }
 
     // If no transport is enabled, just warn and exit
     #[cfg(not(any(feature = "http", feature = "gwp", feature = "bolt")))]
     {
         tracing::error!("No transport features enabled. Enable 'http', 'gwp', and/or 'bolt'.");
+        1
     }
 }
 
@@ -607,12 +616,20 @@ fn listener_failed(name: &str, addr: std::net::SocketAddr, e: &dyn std::error::E
     LISTENER_FAILED.send_replace(true);
 }
 
-/// Exits 1 after a shutdown that a failed listener started, so a supervisor sees it.
+/// 1 after a shutdown that a failed listener started, so a supervisor sees it.
 #[cfg(any(feature = "http", feature = "gwp", feature = "bolt"))]
-fn exit_if_a_listener_failed() {
-    if *LISTENER_FAILED.borrow() {
-        std::process::exit(1);
-    }
+fn exit_code() -> i32 {
+    i32::from(*LISTENER_FAILED.borrow())
+}
+
+/// When a stop was first asked for: the shutdown timeout counts from here.
+static STOPPED_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// What is left of `--shutdown-timeout` since the stop was asked for.
+fn stop_time_left(timeout_secs: u64) -> std::time::Duration {
+    let stopped = *STOPPED_AT.get_or_init(std::time::Instant::now);
+    (stopped + std::time::Duration::from_secs(timeout_secs))
+        .saturating_duration_since(std::time::Instant::now())
 }
 
 /// Completes when the server is asked to stop (see `signalled`), or a listener failed.
@@ -622,6 +639,21 @@ async fn stop_requested() {
     tokio::select! {
         () = signalled() => {}
         _ = failed.wait_for(|failed| *failed) => {}
+    }
+    STOPPED_AT.get_or_init(std::time::Instant::now);
+}
+
+/// Waits for a GWP or Bolt listener to stop, until the shutdown timeout.
+#[cfg(any(feature = "gwp", feature = "bolt"))]
+async fn join_listener(name: &str, handle: tokio::task::JoinHandle<()>, timeout_secs: u64) {
+    if tokio::time::timeout(stop_time_left(timeout_secs), handle)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            timeout_secs,
+            "{name} requests still running at the shutdown timeout; stopping without them"
+        );
     }
 }
 
@@ -698,15 +730,14 @@ async fn within_shutdown_timeout(server: impl std::future::Future<Output = ()>, 
         () = &mut server => {}
         () = async {
             stop_requested().await;
-            tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)).await;
+            tokio::time::sleep(stop_time_left(timeout_secs)).await;
         } => {
             tracing::warn!(timeout_secs, "Requests still running at the shutdown timeout; stopping without them");
         }
     }
 }
 
-/// Rolls back the HTTP transactions still open: the listener is closed, so
-/// their clients can no longer commit them.
+/// Rolls back the HTTP transactions still open, when a stop is asked for.
 #[cfg(feature = "http")]
 fn close_sessions(service: &ServiceState) {
     let open = service.sessions().active_count();
