@@ -217,6 +217,13 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const text = texts[activeTab.id] ?? "";
   const params = tabParams[activeTab.id] ?? NO_PARAMS;
   const paramsKey = `${activeTab.id}:${paramsLoads}`;
+  // A new key mounts the part again with the parameters that last read (back on a tab, or a load), so no row is bad;
+  // a tab's key comes back the same, so the note is cleared here, not left to the key no longer matching.
+  const [mountedParams, setMountedParams] = useState(paramsKey);
+  if (mountedParams !== paramsKey) {
+    setMountedParams(paramsKey);
+    setBadParams(null);
+  }
 
   const persistTabs = useCallback((state: TabState) => writeJson(TABS_KEY, state), []);
 
