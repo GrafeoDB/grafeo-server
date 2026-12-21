@@ -206,6 +206,44 @@ test("a database made with a name alone on a persistent server is persistent", a
   expect(info.storage_mode).toBe("persistent");
 });
 
+test("the first tab keeps its text across a reload and a browser restart", async ({ browser }) => {
+  server = await startServer({ kind: "none" });
+  // A fresh browser: nothing stored yet
+  const first = await browser.newContext();
+  const page = await first.newPage();
+  await open(page);
+  const box = editor(page);
+  await box.click();
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.press("Delete");
+  await box.pressSequentially("MATCH (p:Person) RETURN p.name");
+  await page.reload();
+  await expect(editor(page)).toContainText("MATCH (p:Person) RETURN p.name");
+
+  // A named second tab with its own text
+  await page.getByRole("button", { name: "New query tab" }).click();
+  await editor(page).click();
+  await editor(page).pressSequentially("RETURN 2 AS two");
+  const second = page.getByRole("tablist").getByRole("tab").nth(1);
+  await second.dblclick();
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.type("drafts");
+  await page.keyboard.press("Enter");
+
+  // A restart keeps what the browser keeps across sessions, and drops its session storage
+  const kept = await first.storageState();
+  await first.close();
+  const restarted = await browser.newContext({ storageState: kept });
+  const again = await restarted.newPage();
+  await open(again);
+  const tabs = again.getByRole("tablist");
+  await tabs.getByRole("tab", { name: /drafts/ }).click();
+  await expect(editor(again)).toContainText("RETURN 2 AS two");
+  await tabs.getByRole("tab").first().click();
+  await expect(editor(again)).toContainText("MATCH (p:Person) RETURN p.name");
+  await restarted.close();
+});
+
 test("remembers the theme across a reload", async ({ page }) => {
   await open(page);
   const theme = () => page.evaluate(() => document.documentElement.dataset.theme);

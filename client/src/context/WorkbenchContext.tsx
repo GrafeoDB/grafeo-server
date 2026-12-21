@@ -168,8 +168,14 @@ function newTab(tabs: QueryTab[], language: LanguageId = "gql"): QueryTab {
 function loadTabs(): TabState {
   const stored = readJson<TabState | null>(TABS_KEY, null, (v): v is TabState | null => isTabState(v));
   if (stored) return stored;
-  const tab = newTab([]);
+  // The same id on every load until the tabs are first stored, so the text kept under it is found after a reload
+  const tab: QueryTab = { id: "first", name: "Query 1", language: "gql" };
   return { tabs: [tab], activeTabId: tab.id };
+}
+
+/** A tab's text or parameters, from before 0.6.4 kept for the browser session only. */
+function readTabStored(key: string): string | null {
+  return readStored(key) ?? readStored(key, "session");
 }
 
 const FIRST_QUERY = "MATCH (n) RETURN n LIMIT 25";
@@ -180,7 +186,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const [tabState, setTabState] = useState<TabState>(loadTabs);
   const [texts, setTexts] = useState<Record<string, string>>(() => {
     const out: Record<string, string> = {};
-    for (const tab of tabState.tabs) out[tab.id] = readStored(tabTextKey(tab.id), "session") ?? "";
+    for (const tab of tabState.tabs) out[tab.id] = readTabStored(tabTextKey(tab.id)) ?? "";
     if (tabState.tabs.length === 1 && !out[tabState.activeTabId]) out[tabState.activeTabId] = FIRST_QUERY;
     return out;
   });
@@ -194,9 +200,9 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const [resultsCollapsed, setResultsCollapsed] = useState(false);
   const [history, setHistory] = useState<HistoryEntry[]>(() => readJson(HISTORY_KEY, [], isHistory));
   const [saved, setSaved] = useState<SavedQuery[]>(() => readJson(SAVED_KEY, [], isSavedList));
-  // Each tab's parameters as they last read, kept for the session as its text is
+  // Each tab's parameters as they last read, kept in the browser as its name and text are
   const [tabParams, setTabParams] = useState<Record<string, Params>>(() =>
-    Object.fromEntries(tabState.tabs.map((tab) => [tab.id, readParams(readStored(tabParamsKey(tab.id), "session"))])),
+    Object.fromEntries(tabState.tabs.map((tab) => [tab.id, readParams(readTabStored(tabParamsKey(tab.id)))])),
   );
   // Counts the loads of saved parameters, so the part mounts again with them
   const [paramsLoads, setParamsLoads] = useState(0);
@@ -230,7 +236,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const writeText = useCallback(
     (value: string) => {
       setTexts((prev) => ({ ...prev, [activeTab.id]: value }));
-      writeStored(tabTextKey(activeTab.id), value, "session");
+      writeStored(tabTextKey(activeTab.id), value);
     },
     [activeTab.id],
   );
@@ -245,7 +251,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
 
   const writeParams = useCallback((id: string, value: Params) => {
     setTabParams((prev) => ({ ...prev, [id]: value }));
-    writeStored(tabParamsKey(id), paramsJson(value), "session");
+    writeStored(tabParamsKey(id), paramsJson(value));
   }, []);
 
   const setParams = useCallback(
@@ -279,7 +285,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     (query: string, language?: LanguageId, loaded?: Params) => {
       const tab = newTab(tabState.tabs, language ?? activeTab.language);
       setTexts((prev) => ({ ...prev, [tab.id]: query }));
-      writeStored(tabTextKey(tab.id), query, "session");
+      writeStored(tabTextKey(tab.id), query);
       if (loaded) writeParams(tab.id, loaded);
       updateTabs((prev) => ({ tabs: [...prev.tabs, tab], activeTabId: tab.id }));
     },
@@ -290,8 +296,8 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
 
   const closeTab = useCallback(
     (id: string) => {
-      removeStored(tabTextKey(id), "session");
-      removeStored(tabParamsKey(id), "session");
+      removeStored(tabTextKey(id));
+      removeStored(tabParamsKey(id));
       setTexts((prev) => {
         const next = { ...prev };
         delete next[id];
