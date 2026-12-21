@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Bolt v5 wire protocol transport adapter for Grafeo Server"
 
 [dependencies]
-grafeo-service = { workspace = true }
+grafeo-service = { workspace = true, features = ["cypher"] }
 grafeo-engine = { workspace = true }
 grafeo-common = { workspace = true }
 boltr = { workspace = true }

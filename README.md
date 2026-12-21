@@ -117,7 +117,7 @@ curl -X POST http://localhost:7474/sparql \
   -d '{"query": "PREFIX foaf: <http://xmlns.com/foaf/0.1/> SELECT ?name WHERE { ?p a foaf:Person . ?p foaf:name ?name }"}'
 ```
 
-`/query`, `/batch` and the WebSocket take a `language` field: `gql` (the default), `cypher`, `graphql`, `gremlin`, `sparql` or `sql-pgq` (also `sql`), in any case. Any other name is a 400 that lists these. Bolt (the `language` key of RUN's extra) and GWP (the `language` session parameter) refuse it the same way.
+`/query`, `/batch` and the WebSocket take a `language` field: `gql` (the default), `cypher`, `graphql`, `gremlin`, `sparql` or `sql-pgq` (also `sql`), in any case. Any other name is a 400 that lists these. Bolt (the `language` key of RUN's extra, Cypher when it is absent) and GWP (the `language` session parameter) refuse it the same way.
 
 A write that conflicts with a concurrent transaction is a 409 `conflict` with the reason, on the statement or on `/tx/commit`; nothing of the transaction took effect, so run it again. A failed commit ends the transaction.
 

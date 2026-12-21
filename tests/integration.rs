@@ -9036,7 +9036,7 @@ async fn bolt_summary_reports_write_stats() {
         .unwrap();
 
     let result = session
-        .run("INSERT (:BoltCounted {name: 'Alix'})-[:KNOWS]->(:BoltCounted {name: 'Gus'})")
+        .run("CREATE (:BoltCounted {name: 'Alix'})-[:KNOWS]->(:BoltCounted {name: 'Gus'})")
         .await
         .unwrap();
     let Some(BoltValue::Dict(stats)) = result.summary.get("stats") else {
@@ -9794,7 +9794,7 @@ async fn bolt_unavailable_database_is_a_transient_error() {
 
     let mut session = boltr::client::BoltSession::connect(addr).await.unwrap();
     session.begin().await.unwrap();
-    let _summary = session.run("INSERT (:Probe)").await.unwrap();
+    let _summary = session.run("CREATE (:Probe)").await.unwrap();
     close_default(&service);
 
     let unavailable = "Neo.TransientError.General.DatabaseUnavailable";
@@ -10024,6 +10024,66 @@ async fn bolt_unknown_language_is_refused() {
     );
 }
 
+/// Bolt runs Cypher unless the `language` extra names another language:
+/// Neo4j drivers cannot set it, and Cypher-only syntax used to fail as GQL.
+#[cfg(feature = "bolt")]
+#[tokio::test]
+async fn bolt_runs_cypher_by_default() {
+    use boltr::types::{BoltDict, BoltValue};
+    let (_http, bolt_addr) = spawn_server_with_bolt().await;
+    let mut session = boltr::client::BoltSession::connect(bolt_addr)
+        .await
+        .unwrap();
+    for (statement, expected) in [
+        ("WITH 1 AS x RETURN x", BoltValue::Integer(1)),
+        (
+            "CREATE (n:Projected {name: 'Alix', age: 30}) RETURN n {.name}",
+            BoltValue::Dict(BoltDict::from([(
+                "name".to_string(),
+                BoltValue::String("Alix".to_string()),
+            )])),
+        ),
+        (
+            "RETURN [x IN range(1, 3) | x * 2]",
+            BoltValue::List(vec![
+                BoltValue::Integer(2),
+                BoltValue::Integer(4),
+                BoltValue::Integer(6),
+            ]),
+        ),
+        ("RETURN 1.5", BoltValue::Float(1.5)),
+    ] {
+        let result = session
+            .run(statement)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+        assert_eq!(result.records[0][0], expected, "{statement}");
+    }
+
+    let params = std::collections::HashMap::from([("x".to_string(), BoltValue::Integer(41))]);
+    let result = session
+        .run_with_params("WITH $x AS x RETURN x + 1", params, BoltDict::new())
+        .await
+        .unwrap();
+    assert_eq!(result.records[0][0], BoltValue::Integer(42));
+
+    // The extra still selects GQL, whose INSERT Cypher does not have.
+    let gql = BoltDict::from([("language".to_string(), BoltValue::String("gql".into()))]);
+    let inserted = session
+        .run_with_params(
+            "INSERT (:InsertedOverBolt)",
+            std::collections::HashMap::new(),
+            gql,
+        )
+        .await
+        .unwrap();
+    let Some(BoltValue::Dict(stats)) = inserted.summary.get("stats") else {
+        panic!("expected a stats dict in {:?}", inserted.summary);
+    };
+    assert_eq!(stats.get("nodes-created"), Some(&BoltValue::Integer(1)));
+    session.close().await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Exact decimals (engine 0.6: a GQL number with a point is a decimal)
 // ---------------------------------------------------------------------------
@@ -10073,7 +10133,15 @@ async fn bolt_returns_a_decimal_as_its_text() {
     let mut session = boltr::client::BoltSession::connect(bolt_addr)
         .await
         .unwrap();
-    let result = session.run("RETURN 1.50 AS d").await.unwrap();
+    // A decimal literal is GQL's; Bolt's default Cypher reads 1.50 as a float.
+    let gql = boltr::types::BoltDict::from([(
+        "language".to_string(),
+        boltr::types::BoltValue::String("gql".to_string()),
+    )]);
+    let result = session
+        .run_with_params("RETURN 1.50 AS d", std::collections::HashMap::new(), gql)
+        .await
+        .unwrap();
     assert_eq!(
         result.records[0][0],
         boltr::types::BoltValue::String("1.50".to_string())

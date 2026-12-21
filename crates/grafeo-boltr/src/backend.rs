@@ -355,11 +355,13 @@ impl BoltBackend for GrafeoBackend {
         let audit_session = session_arc.clone();
         let params = convert_params(parameters);
 
-        // Grafeo extension: language selection via extra dict.
+        // Grafeo extension: language selection via extra dict. Neo4j drivers
+        // cannot set it, so Bolt runs Cypher unless the client names another.
         let language = extra
             .get("language")
             .and_then(|v| v.as_str())
-            .map(String::from);
+            .unwrap_or("cypher")
+            .to_owned();
 
         let result = tokio::task::spawn_blocking(move || {
             let session = session_arc.lock();
@@ -369,14 +371,12 @@ impl BoltBackend for GrafeoBackend {
             } else {
                 Some(&params)
             };
-            QueryService::dispatch(engine, &statement, language.as_deref(), params_opt).map_err(
-                |e| {
-                    bolt_error(e, |message| BoltError::Query {
-                        code: boltr::status::SYNTAX_ERROR.to_string(),
-                        message,
-                    })
-                },
-            )
+            QueryService::dispatch(engine, &statement, Some(&language), params_opt).map_err(|e| {
+                bolt_error(e, |message| BoltError::Query {
+                    code: boltr::status::SYNTAX_ERROR.to_string(),
+                    message,
+                })
+            })
         })
         .await
         .map_err(BoltError::backend)??;
