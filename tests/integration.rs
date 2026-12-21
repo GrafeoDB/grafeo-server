@@ -9522,6 +9522,64 @@ async fn gwp_concurrent_merge_is_gqlstatus_40001() {
     assert_eq!(code, "40001", "a MERGE conflict is a serialization failure");
 }
 
+/// `--query-timeout` holds over GWP as over HTTP: a statement that runs past
+/// it fails at the timeout with GQLSTATUS 25I03, where GWP ran it to its end,
+/// and stops, so the session runs its next statement at once.
+#[cfg(feature = "gwp")]
+#[tokio::test]
+async fn gwp_statement_past_the_query_timeout_is_gqlstatus_25i03() {
+    let config = grafeo_service::ServiceConfig {
+        data_dir: None,
+        read_only: false,
+        allow_external_access: false,
+        session_ttl: 300,
+        query_timeout: 1,
+        rate_limit: 0,
+        rate_limit_window: 60,
+        #[cfg(feature = "auth")]
+        auth_token: None,
+        #[cfg(feature = "auth")]
+        auth_user: None,
+        #[cfg(feature = "auth")]
+        auth_password: None,
+        #[cfg(feature = "auth")]
+        token_store_path: None,
+        #[cfg(feature = "replication")]
+        replication_mode: grafeo_service::replication::ReplicationMode::Standalone,
+        backup_dir: None,
+        backup_retention: None,
+        audit: None,
+    };
+    let endpoint = serve_gwp(grafeo_service::ServiceState::new(&config)).await;
+    let conn = gwp::client::GqlConnection::connect(&endpoint)
+        .await
+        .unwrap();
+    let mut session = conn.create_session().await.unwrap();
+
+    let started = std::time::Instant::now();
+    let mut cursor = session
+        .execute_simple("FOR x IN range(1, 300000000) FILTER x % 7 = 99 RETURN count(x) AS c")
+        .await
+        .unwrap();
+    assert!(!cursor.is_success().await.unwrap());
+    let summary = cursor.summary().await.unwrap().cloned().unwrap();
+    assert_eq!(summary.status.unwrap().code, "25I03");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "answered at the timeout, took {:?}",
+        started.elapsed()
+    );
+
+    let started = std::time::Instant::now();
+    let mut cursor = session.execute_simple("RETURN 1 AS one").await.unwrap();
+    assert!(cursor.is_success().await.unwrap());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the timed-out statement stopped, took {:?}",
+        started.elapsed()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // An unavailable database: its own code over GWP (08I01) and Bolt
 // ---------------------------------------------------------------------------

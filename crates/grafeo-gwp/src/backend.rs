@@ -22,7 +22,7 @@ use uuid::Uuid;
 use grafeo_service::ServiceState;
 use grafeo_service::admin::AdminService;
 use grafeo_service::error::ServiceError;
-use grafeo_service::query::QueryService;
+use grafeo_service::query::{QueryService, run_with_timeout};
 use grafeo_service::search::SearchService;
 
 use crate::encode::{convert_params, grafeo_to_gwp};
@@ -130,10 +130,16 @@ impl GrafeoBackend {
             .get_available(name)
             .map_err(|e| GqlError::Session(e.to_string()))?;
         let policy = self.state.remote_policy();
+        let timeout = self.state.effective_timeout(None);
         #[cfg(not(feature = "auth"))]
         let identity = None;
         tokio::task::spawn_blocking(move || {
-            grafeo_service::remote::remote_session(&entry.db(), identity, policy)
+            let mut session = grafeo_service::remote::remote_session(&entry.db(), identity, policy);
+            // The engine stops a statement at the timeout too, so one the caller
+            // gave up on does not hold the session, or write into its transaction;
+            // `--query-timeout 0` lifts the engine's own default as well.
+            session.set_query_timeout(timeout);
+            session
         })
         .await
         .map_err(GqlError::backend)
@@ -528,7 +534,8 @@ impl GqlBackend for GrafeoBackend {
         let audit_session = session_arc.clone();
         let params = convert_params(parameters);
 
-        let result = tokio::task::spawn_blocking(move || {
+        let timeout = self.state.effective_timeout(None);
+        let result = run_with_timeout(timeout, move || {
             let session = session_arc.lock();
             if let Some(ref lang) = session.language {
                 // Language override set via Configure, route through dispatch
@@ -556,7 +563,6 @@ impl GqlBackend for GrafeoBackend {
             }
         })
         .await
-        .map_err(GqlError::backend)?
         .map_err(|e| {
             gql_error(e, |message| {
                 GqlError::status(status::INVALID_SYNTAX, message)
