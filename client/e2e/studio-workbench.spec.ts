@@ -274,6 +274,14 @@ test("the first tab keeps its text across a reload and a browser restart", async
   await restarted.close();
 });
 
+test("the browser draws its own parts, the scrollbars too, in the theme", async ({ page }) => {
+  await open(page);
+  const scheme = () => page.evaluate(() => getComputedStyle(document.documentElement).colorScheme);
+  expect(await scheme()).toBe("dark");
+  await page.getByRole("button", { name: /light/i }).first().click();
+  expect(await scheme()).toBe("light");
+});
+
 test("remembers the theme across a reload", async ({ page }) => {
   await open(page);
   const theme = () => page.evaluate(() => document.documentElement.dataset.theme);
