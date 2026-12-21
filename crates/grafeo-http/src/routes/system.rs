@@ -21,22 +21,24 @@ use crate::types::{AuthStatus, HealthResponse, ResourceDefaults, SystemResources
 pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
     let dbs = state.databases();
     #[cfg(feature = "auth")]
-    let (credentials, token_store) = state
-        .auth()
-        .map_or((false, false), |auth| (true, auth.token_store().is_some()));
+    let (credentials, basic, token_store) = state.auth().map_or((false, false, false), |auth| {
+        (true, auth.basic_enabled(), auth.token_store().is_some())
+    });
     #[cfg(not(feature = "auth"))]
-    let (credentials, token_store) = (false, false);
+    let (credentials, basic, token_store) = (false, false, false);
     Json(HealthResponse {
         status: "ok".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         engine_version: env!("GRAFEO_ENGINE_VERSION").to_string(),
         persistent: dbs.data_dir().is_some(),
         read_only: dbs.is_read_only(),
+        backups: state.backup_dir().is_some(),
         uptime_seconds: state.uptime_secs(),
         active_sessions: state.sessions().active_count(),
         features: state.enabled_features().clone(),
         auth: AuthStatus {
             credentials,
+            basic,
             token_store,
         },
     })

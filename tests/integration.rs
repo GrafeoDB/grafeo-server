@@ -10984,9 +10984,21 @@ async fn health_says_whether_credentials_and_tokens_are_kept() {
         .unwrap();
     assert_eq!(
         body["auth"],
-        json!({"credentials": false, "token_store": false}),
+        json!({"credentials": false, "basic": false, "token_store": false}),
         "{body}"
     );
+    assert_eq!(body["backups"], false, "{body}");
+
+    let (with_backups, _data, _backups) = spawn_server_with_backup().await;
+    let body: Value = Client::new()
+        .get(format!("{with_backups}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["backups"], true, "{body}");
 }
 
 #[cfg(feature = "auth")]
@@ -11001,15 +11013,24 @@ async fn health_flags_follow_the_auth_configuration() {
             .json()
             .await
             .unwrap();
-        (
+        [
             body["auth"]["credentials"].clone(),
+            body["auth"]["basic"].clone(),
             body["auth"]["token_store"].clone(),
-        )
+        ]
     };
     let token_only = spawn_server_with_auth("secret-token").await;
-    assert_eq!(health(token_only).await, (json!(true), json!(false)));
+    assert_eq!(
+        health(token_only).await,
+        [true, false, false].map(Value::from)
+    );
+    let basic = spawn_server_with_basic_auth("admin", "secret").await;
+    assert_eq!(health(basic).await, [true, true, false].map(Value::from));
     let (with_store, _, _) = spawn_server_with_token_store("admin-token", vec![]).await;
-    assert_eq!(health(with_store).await, (json!(true), json!(true)));
+    assert_eq!(
+        health(with_store).await,
+        [true, false, true].map(Value::from)
+    );
 }
 
 #[cfg(feature = "gwp")]

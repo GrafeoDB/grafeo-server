@@ -98,6 +98,8 @@ pub struct HealthResponse {
     pub persistent: bool,
     /// Whether the server is in read-only mode.
     pub read_only: bool,
+    /// Whether the server keeps backups (`--backup-dir`).
+    pub backups: bool,
     /// Server uptime in seconds.
     pub uptime_seconds: u64,
     /// Number of active transaction sessions across all databases.
@@ -114,6 +116,10 @@ pub struct AuthStatus {
     /// Whether the server checks credentials (a token, a Basic login or a
     /// token store is configured).
     pub credentials: bool,
+    /// Whether a Basic login (`--auth-user` and `--auth-password`) can
+    /// succeed. With credentials but no Basic login, a client signs in with
+    /// a bearer token.
+    pub basic: bool,
     /// Whether the server keeps API tokens, so `/admin/tokens` manages them.
     pub token_store: bool,
 }

@@ -44,6 +44,8 @@ export interface HealthResponse {
   engine_version: string;
   persistent: boolean;
   read_only: boolean;
+  /** Whether the server keeps backups (`--backup-dir`). */
+  backups: boolean;
   uptime_seconds: number;
   active_sessions: number;
   features: EnabledFeatures;
@@ -54,6 +56,8 @@ export interface HealthResponse {
 export interface AuthStatus {
   /** Whether the server checks credentials. */
   credentials: boolean;
+  /** Whether a Basic login can succeed; with credentials but none, the Studio signs in with a token. */
+  basic: boolean;
   /** Whether the server keeps API tokens (`/admin/tokens`). */
   token_store: boolean;
 }
