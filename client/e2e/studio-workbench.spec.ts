@@ -82,11 +82,22 @@ test("a relationship cell selects its relationship, and the inspector shows it",
   await expect(inspector.getByText("2014").first()).toBeVisible();
 });
 
-test("shows a failed query as an error, never as an empty result", async ({ page }) => {
+test("shows a failed query as an error once, never as an empty result", async ({ page }) => {
   await open(page);
   await run(page, "MATCH (n RETURN n");
-  await expect(page.getByRole("alert").first()).toBeVisible();
+  // In the graph area, the syntax error's marker in its own block; the status bar and the results only say it failed
+  const error = page.getByRole("alert");
+  await expect(error).toHaveCount(1);
+  await expect(error.locator("pre")).toContainText("^");
+  await expect(page.locator(".gu-statusbar").getByText("Query failed", { exact: true })).toBeVisible();
+  await expect(page.getByText("No results: the query failed.")).toBeVisible();
   await expect(page.getByRole("table", { name: "Results" })).toHaveCount(0);
+});
+
+test("a write without rows says what it changed", async ({ page }) => {
+  await open(page);
+  await run(page, SEED);
+  await expect(page.getByText("Created 2 nodes and 1 relationship.")).toBeVisible();
 });
 
 test("explains a query in the plan view", async ({ page }) => {

@@ -53,6 +53,8 @@ export function toQueryResult(response: QueryResponse): QueryResult {
     timeMs: response.execution_time_ms,
     // The results panel shows them above the rows; an older server sends none
     warnings: response.warnings ?? [],
+    // A write without rows says in the graph area what it changed
+    counters: response.counters,
   };
 }
 

@@ -43,7 +43,8 @@ function StudioStatus({ explorer }: { explorer: Explorer }) {
   if (reachable === false) state = <StatusItem tone="error">Server unreachable</StatusItem>;
   else if (wb.running) state = <StatusItem>Running query…</StatusItem>;
   else if (wb.refused) state = <StatusItem tone="error">{REFUSED_SHORT[wb.refused]}</StatusItem>;
-  else if (wb.error) state = <StatusItem tone="error">{wb.error}</StatusItem>;
+  // The graph area shows the error itself
+  else if (wb.error) state = <StatusItem tone="error">Query failed</StatusItem>;
   else state = <StatusItem tone="ok">Ready</StatusItem>;
   return (
     <StatusBar

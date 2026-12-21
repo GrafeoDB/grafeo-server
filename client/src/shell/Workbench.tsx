@@ -286,7 +286,8 @@ export function ResultsArea({ explorer }: { explorer: Explorer }) {
   if (selectionOpen && !listing) setSelectionOpen(false);
   if (wb.running) return <StateNote kind="running" />;
   if (wb.refused) return <StateNote kind={wb.refused} />;
-  if (wb.error) return <StateNote kind="error" message={wb.error} />;
+  // The graph area shows the error, which a failed query leaves in every view
+  if (wb.error) return <StateNote kind="note" message="No results: the query failed." />;
   if (!wb.result) return <StateNote kind="empty" />;
   return (
     <ResultsPanel
