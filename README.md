@@ -83,11 +83,14 @@ Building needs Rust 1.100.0 or newer, `protoc` (the Protocol Buffers compiler, f
 
 ## API
 
+A server with credentials (as the Docker quick start sets) answers 401 to every API request below without them; only `/health` and `/ready` answer without. Send the token as `-H "Authorization: Bearer $GRAFEO_AUTH_TOKEN"` (or `-H "X-API-Key: $GRAFEO_AUTH_TOKEN"`), or the `--auth-user` and `--auth-password` login as `-u user:password`. The first example shows the header; the others leave it out. A server from source on loopback without credentials needs none.
+
 ### Query (auto-commit)
 
 ```bash
 # GQL (default)
 curl -X POST http://localhost:7474/query \
+  -H "Authorization: Bearer $GRAFEO_AUTH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"query": "INSERT (:Person {name: '\''Alice'\'', age: 30})"}'
 
@@ -151,6 +154,47 @@ curl -X POST http://localhost:7474/query \
 # "warnings": [{"code": "01X02", "kind": "deprecation", "message": "..."}]
 ```
 
+A query past `--query-timeout` stops and answers 504 `timeout`.
+
+### Databases
+
+A server starts with the `default` database, which is persistent when `--data-dir` is set. `POST /db` creates another one, in memory unless the request sets `"storage_mode": "Persistent"` (which needs `--data-dir`). A query picks a database with its `database` field.
+
+```bash
+# In memory (the default)
+curl -X POST http://localhost:7474/db \
+  -H "Content-Type: application/json" \
+  -d '{"name": "scratch"}'
+
+# Persistent, stored under --data-dir
+curl -X POST http://localhost:7474/db \
+  -H "Content-Type: application/json" \
+  -d '{"name": "sales", "storage_mode": "Persistent"}'
+# {"name": "sales", "node_count": 0, "edge_count": 0, "persistent": true, "database_type": "lpg"}
+
+# Query it
+curl -X POST http://localhost:7474/query \
+  -H "Content-Type: application/json" \
+  -d '{"query": "MATCH (n) RETURN count(n)", "database": "sales"}'
+```
+
+`storage_mode` and `database_type` sit beside `name`, not inside `options` (where they are ignored), and take the values as written here: `storage_mode` is `InMemory` or `Persistent`, `database_type` is `Lpg` (the default), `Rdf`, `OwlSchema`, `RdfsSchema` or `JsonSchema`. The last three take a base64 `schema_file` and need the build features of the same name (in the full build). `options` sets `memory_limit_bytes`, `wal_enabled`, `wal_durability` (`sync`, `batch`, `adaptive` or `nosync`), `backward_edges`, `spill_path` and `section_tiers`. `GET /system/resources` shows the defaults and whether persistent storage is available.
+
+| Route | Purpose |
+|-------|---------|
+| `GET /db` | List databases |
+| `POST /db` | Create a database |
+| `GET /db/{name}` | Type, storage mode, WAL and version of a database |
+| `DELETE /db/{name}` | Drop a database and its data (not `default`) |
+| `GET /db/{name}/stats` | Node, edge, label and property counts, memory and disk bytes |
+| `GET /db/{name}/schema` | Labels, edge types and property keys |
+| `GET`, `POST /db/{name}/graphs`; `DELETE /db/{name}/graphs/{graph}` | Named graphs (`{"name": "q3"}`) |
+| `GET`, `POST /db/{name}/schemas`; `DELETE /db/{name}/schemas/{schema}` | Schemas (`{"name": "s1"}`) |
+| `POST /db/{name}/import/tsv` | Import an edge list (`{"data": "1\t2\n2\t3", "edge_type": "LINKS"}`) |
+| `POST /db/{name}/upsert/nodes`, `POST /db/{name}/upsert/edges` | [Upserts](#upserts) |
+| `GET`, `POST /db/{name}/sparql` | SPARQL 1.1 Protocol |
+| `GET`, `PUT`, `POST`, `DELETE`, `HEAD /db/{name}/graph-store` | SPARQL 1.1 Graph Store HTTP Protocol |
+
 ### Graph Algorithms (CALL Procedures)
 
 All query endpoints support `CALL` procedures for 22+ built-in graph algorithms:
@@ -191,15 +235,17 @@ curl -X POST http://localhost:7474/admin/default/wal/checkpoint
 # Database integrity validation
 curl http://localhost:7474/admin/default/validate
 
-# Create a property index
+# Create a property index (on a property key, for every label)
 curl -X POST http://localhost:7474/admin/default/index \
   -H "Content-Type: application/json" \
-  -d '{"index_type": "property", "label": "Person", "property": "name"}'
+  -d '{"type": "property", "property": "name"}'
+# {"created": true}
 
-# Drop an index
+# Drop an index (the body names it as the create did)
 curl -X DELETE http://localhost:7474/admin/default/index \
   -H "Content-Type: application/json" \
-  -d '{"index_type": "property", "label": "Person", "property": "name"}'
+  -d '{"type": "property", "property": "name"}'
+# {"dropped": true}
 
 # Query plan cache statistics
 curl http://localhost:7474/admin/default/cache
@@ -218,28 +264,44 @@ Compaction needs the database to itself (409 while a transaction or another requ
 
 ### Search
 
-Vector, text, and hybrid search endpoints. Require the corresponding engine features (`vector-index`, `text-index`, `hybrid-search`), available in the full tier.
+Vector, text, and hybrid search endpoints. Require the corresponding engine features (`vector-index`, `text-index`, `hybrid-search`), available in the full tier. Each search needs an index on the label and property it reads; `database` picks a database (default: `default`).
 
 ```bash
-# Vector similarity search (KNN via HNSW index)
+# Nodes to search
+curl -X POST http://localhost:7474/query \
+  -H "Content-Type: application/json" \
+  -d '{"query": "INSERT (:Doc {body: '\''graph database server'\'', embedding: vector([0.1, 0.2, 0.3])}), (:Doc {body: '\''vector search'\'', embedding: vector([0.9, 0.1, 0.0])})"}'
+
+# Vector index (HNSW): label, property, and optionally dimensions, metric, m, ef_construction
+curl -X POST http://localhost:7474/admin/default/index \
+  -H "Content-Type: application/json" \
+  -d '{"type": "vector", "label": "Doc", "property": "embedding", "dimensions": 3, "metric": "cosine"}'
+
+# Text index (BM25)
+curl -X POST http://localhost:7474/admin/default/index \
+  -H "Content-Type: application/json" \
+  -d '{"type": "text", "label": "Doc", "property": "body"}'
+
+# Vector similarity search (KNN); "ef" sets the search beam
 curl -X POST http://localhost:7474/search/vector \
   -H "Content-Type: application/json" \
-  -d '{"database": "default", "vector": [0.1, 0.2, 0.3], "top_k": 10}'
+  -d '{"label": "Doc", "property": "embedding", "query_vector": [0.1, 0.2, 0.3], "k": 10}'
+# {"hits": [{"node_id": 0, "score": 0.0}, {"node_id": 1, "score": 0.675...}]}
 
 # Full-text BM25 search
 curl -X POST http://localhost:7474/search/text \
   -H "Content-Type: application/json" \
-  -d '{"database": "default", "query": "graph database", "top_k": 10}'
+  -d '{"label": "Doc", "property": "body", "query": "graph database", "k": 10}'
 
-# Hybrid search (vector + text with rank fusion)
+# Hybrid search (vector + text with rank fusion); query_vector is optional
 curl -X POST http://localhost:7474/search/hybrid \
   -H "Content-Type: application/json" \
-  -d '{"database": "default", "query": "graph database", "vector": [0.1, 0.2, 0.3], "top_k": 10}'
+  -d '{"label": "Doc", "text_property": "body", "vector_property": "embedding", "query_text": "graph database", "query_vector": [0.1, 0.2, 0.3], "k": 10}'
 ```
 
 ### Batch Queries
 
-Execute multiple queries atomically in a single request. All queries run within an implicit transaction - if any query fails, the entire batch is rolled back.
+Execute multiple queries atomically in a single request. All queries run within an implicit transaction: if any query fails, the entire batch is rolled back.
 
 ```bash
 curl -X POST http://localhost:7474/batch \
@@ -322,14 +384,21 @@ The `id` field is optional and echoed back for request/response correlation.
 
 ### GQL Wire Protocol (GWP)
 
-The gwp, standard and full builds include a gRPC-based binary wire protocol on port 7688, fully aligned with the GQL type system (ISO/IEC 39075). The gwp image always serves it; next to HTTP it opens only with `--gwp` (`GRAFEO_GWP=true`), which the full image passes. Use the [`gwp`](https://crates.io/crates/gwp) (0.4) Rust client or any gRPC client.
+The gwp, standard and full builds include a gRPC-based binary wire protocol on port 7688, fully aligned with the GQL type system (ISO/IEC 39075). The gwp image always serves it; next to HTTP it opens only with `--gwp` (`GRAFEO_GWP=true`), which the full image sets. Use the [`gwp`](https://crates.io/crates/gwp) (0.5.2) Rust client or any gRPC client.
+
+With authentication on, the handshake carries the credentials: the token as a bearer token, or the `--auth-user` and `--auth-password` login as basic credentials (`Method::Basic(BasicAuth { username, password })`). Without credentials on the server, `conn.create_session()` opens a session.
 
 ```rust
 use gwp::client::GqlConnection;
+use gwp::proto::{AuthCredentials, auth_credentials::Method};
 use std::collections::HashMap;
 
 let conn = GqlConnection::connect("http://localhost:7688").await?;
-let mut session = conn.create_session().await?;
+let mut session = conn
+    .create_session_with_credentials(AuthCredentials {
+        method: Some(Method::BearerToken("my-secret-token".to_owned())),
+    })
+    .await?;
 
 let mut cursor = session.execute(
     "MATCH (n:Person) RETURN n.name",
@@ -346,9 +415,19 @@ Configure the port with `--gwp-port` or `GRAFEO_GWP_PORT` (default: 7688).
 
 ### Bolt v5.x (BoltR)
 
-The bolt and full builds include a Bolt v5.x wire protocol on port 7687, compatible with Neo4j drivers. The bolt image always serves it; next to HTTP it opens only with `--bolt` (`GRAFEO_BOLT=true`), which the full image passes. Use the [`boltr`](https://crates.io/crates/boltr) (0.3) Rust client or any Bolt v5 driver (Python `neo4j`, JavaScript `neo4j-driver`, etc.).
+The bolt and full builds include a Bolt v5.x wire protocol on port 7687, compatible with Neo4j drivers. The bolt image always serves it; next to HTTP it opens only with `--bolt` (`GRAFEO_BOLT=true`), which the full image sets. Use the [`boltr`](https://crates.io/crates/boltr) (0.5) Rust client or any Bolt v5 driver (Python `neo4j`, JavaScript `neo4j-driver`, etc.).
 
-Write statements return Neo4j's `stats` in the PULL summary, which drivers expose as `summary.counters`.
+With authentication on, a driver logs in with the token as a bearer token, or with the `--auth-user` and `--auth-password` login as basic auth; a token sent as a basic password is refused.
+
+```python
+import neo4j
+
+driver = neo4j.GraphDatabase.driver("bolt://localhost:7687", auth=neo4j.bearer_auth("my-secret-token"))
+# or auth=neo4j.basic_auth("admin", "secret")
+records, summary, keys = driver.execute_query("MATCH (p:Person) RETURN p.name AS name")
+```
+
+Statements run as Cypher; a client that can set RUN's extra picks another language with its `language` key. Write statements return Neo4j's `stats` in the PULL summary, which drivers expose as `summary.counters`.
 
 Configure the port with `--bolt-port` or `GRAFEO_BOLT_PORT` (default: 7687).
 
