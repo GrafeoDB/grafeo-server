@@ -473,6 +473,23 @@ test("a parameter that does not read holds the run back and says why", async ({ 
   expect(asked).toBe(false);
 });
 
+test("a parameter that did not read holds no run back once its tab is left and opened again", async ({ page }) => {
+  await open(page);
+  await write(page, "RETURN 1 AS one");
+  await page.getByRole("button", { name: "Add parameter" }).click();
+  await page.getByRole("textbox", { name: "Name of parameter 1" }).fill("my name");
+  await runButton(page).click();
+  await expect(page.getByText("A query parameter does not read yet; its row says why.").first()).toBeVisible();
+
+  // Back on the tab the part opens with the parameters that last read, here none, so nothing holds the run back
+  const first = page.getByRole("tablist").getByRole("tab").first();
+  await page.getByRole("button", { name: "New query tab" }).click();
+  await first.click();
+  await expect(page.getByRole("textbox", { name: "Name of parameter 1" })).toHaveCount(0);
+  await runIt(page);
+  await expect(page.getByText("A query parameter does not read yet; its row says why.")).toHaveCount(0);
+});
+
 test("a saved query keeps its parameters and opens with them", async ({ page }) => {
   await open(page);
   await run(page, SEED);
