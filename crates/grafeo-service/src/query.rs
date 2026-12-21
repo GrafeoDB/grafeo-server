@@ -507,7 +507,9 @@ fn dispatch_query(
 
         // Cypher
         #[cfg(feature = "cypher")]
-        (Language::Cypher, _) => session.execute_cypher(statement),
+        (Language::Cypher, Some(p)) => session.execute_cypher_with_params(statement, p.clone()),
+        #[cfg(feature = "cypher")]
+        (Language::Cypher, None) => session.execute_cypher(statement),
         #[cfg(not(feature = "cypher"))]
         (Language::Cypher, _) => {
             return Err(ServiceError::BadRequest(
@@ -541,7 +543,9 @@ fn dispatch_query(
 
         // SPARQL
         #[cfg(feature = "sparql")]
-        (Language::Sparql, _) => session.execute_sparql(statement),
+        (Language::Sparql, Some(p)) => session.execute_sparql_with_params(statement, p.clone()),
+        #[cfg(feature = "sparql")]
+        (Language::Sparql, None) => session.execute_sparql(statement),
         #[cfg(not(feature = "sparql"))]
         (Language::Sparql, _) => {
             return Err(ServiceError::BadRequest(
@@ -1206,6 +1210,34 @@ mod tests {
         let session = entry.db().session();
         let err = QueryService::dispatch(&session, "TOTALLY BROKEN", None, None).unwrap_err();
         assert!(matches!(err, ServiceError::BadRequest(_)));
+    }
+
+    /// Cypher and SPARQL bind their parameters like GQL does; both used to
+    /// drop them (`Missing parameter: $x`, an unbound SPARQL variable).
+    #[tokio::test]
+    async fn dispatch_binds_parameters_in_every_language() {
+        let s = state();
+        let entry = s.databases().get("default").unwrap();
+        let session = entry.db().session();
+        let params = HashMap::from([("x".to_string(), grafeo_common::Value::Int64(41))]);
+        let cases = [
+            ("gql", "RETURN $x AS x", true),
+            ("cypher", "RETURN $x AS x", cfg!(feature = "cypher")),
+            (
+                "sparql",
+                "SELECT ?x WHERE { BIND($x AS ?x) }",
+                cfg!(feature = "sparql"),
+            ),
+        ];
+        for (language, statement, _) in cases.into_iter().filter(|case| case.2) {
+            let qr = QueryService::dispatch(&session, statement, Some(language), Some(&params))
+                .unwrap_or_else(|e| panic!("{language}: {e}"));
+            let value = match &qr.rows()[0][0] {
+                grafeo_common::Value::RdfTerm(term) => term.export_value(),
+                other => other.clone(),
+            };
+            assert_eq!(value, grafeo_common::Value::Int64(41), "{language}");
+        }
     }
 
     // -----------------------------------------------------------------------

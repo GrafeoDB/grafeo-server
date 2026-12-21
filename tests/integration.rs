@@ -178,6 +178,39 @@ async fn cypher_endpoint_works() {
     assert_ne!(rows.as_slice(), [] as [serde_json::Value; 0]);
 }
 
+/// `/cypher` binds `params`; it used to answer 400 `Missing parameter: $x`.
+#[tokio::test]
+async fn cypher_endpoint_binds_parameters() {
+    let base = spawn_server().await;
+    let resp = Client::new()
+        .post(format!("{base}/cypher"))
+        .json(&json!({"query": "RETURN $x AS x", "params": {"x": 41}}))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["rows"][0][0], 41, "{body}");
+}
+
+/// `/sparql` binds `params`; the variable used to stay unbound (null).
+#[cfg(feature = "sparql")]
+#[tokio::test]
+async fn sparql_endpoint_binds_parameters() {
+    let base = spawn_server().await;
+    let resp = Client::new()
+        .post(format!("{base}/sparql"))
+        .json(&json!({"query": "SELECT ?x WHERE { BIND($x AS ?x) }", "params": {"x": 41}}))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["rows"][0][0]["$term"]["value"], "41", "{body}");
+}
+
 // ---------------------------------------------------------------------------
 // Transaction lifecycle
 // ---------------------------------------------------------------------------
