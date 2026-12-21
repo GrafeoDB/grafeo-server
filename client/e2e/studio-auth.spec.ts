@@ -215,6 +215,8 @@ test.describe("Studio behind Basic auth (#90)", () => {
     const page = await context.newPage();
     await page.goto(`${base}/studio/`);
     await expectStudioLoaded(page);
+    // The browser's login is the sign-in here: no token is asked for.
+    await expect(page.getByLabel("API token")).toHaveCount(0);
     await context.close();
   });
 });
@@ -228,19 +230,69 @@ test.describe("Studio on other authentication modes", () => {
     expect(response?.headers()["content-security-policy"]).toBe("frame-ancestors 'none'");
     await expectStudioLoaded(page);
   });
+});
 
-  test("a token-only server refuses the Studio page", async ({ browser }) => {
-    // The Studio signs in with Basic credentials only; a sign-in for
-    // token-only servers comes with the rebuilt Studio. Until then the page
-    // is refused rather than shown empty.
+/**
+ * A token-only server: a browser can't send a bearer token with a page load, so the Studio's files load without one
+ * and the Studio asks for the token before it calls the API. The token is kept for the browser tab's session only.
+ */
+test.describe("Studio on a token-only server", () => {
+  const SIGN_IN = { name: "Sign in", level: 1 } as const;
+
+  async function signIn(page: Page, token: string) {
+    await page.getByLabel("API token").fill(token);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  }
+
+  test("asks for the token, then loads with it", async ({ page }) => {
     const base = await start({ kind: "token", token: TOKEN });
-    const context = await signedIn(browser);
-    const page = await context.newPage();
     const response = await page.goto(`${base}/studio/`);
-    expect(response?.status()).toBe(401);
+    expect(response?.status()).toBe(200);
     // No Basic prompt: a user name and password could never get through.
     expect(response?.headers()["www-authenticate"]).toBeUndefined();
-    await context.close();
+    await expect(page.getByRole("heading", SIGN_IN)).toBeVisible();
+    await expect(page.getByLabel("API token")).toHaveAttribute("type", "password");
+    await signIn(page, TOKEN);
+    await expectStudioLoaded(page);
+    await expect(page.getByRole("heading", SIGN_IN)).toHaveCount(0);
+    // In the tab's session storage only: never in localStorage or the address.
+    const stored = await page.evaluate(() => ({ local: JSON.stringify(localStorage), session: JSON.stringify(sessionStorage) }));
+    expect(stored.local).not.toContain(TOKEN);
+    expect(stored.session).toContain(TOKEN);
+    expect(page.url()).not.toContain(TOKEN);
+  });
+
+  test("a wrong token is not accepted", async ({ page }) => {
+    const base = await start({ kind: "token", token: TOKEN });
+    await page.goto(`${base}/studio/`);
+    await signIn(page, "wrong-token");
+    await expect(page.getByLabel("API token")).toHaveAccessibleDescription(/The server did not accept this token\./);
+    await expect(page.getByRole("heading", SIGN_IN)).toBeVisible();
+    expect(await page.evaluate(() => JSON.stringify(sessionStorage))).not.toContain("wrong-token");
+  });
+
+  test("a reload keeps the session, at the page it was opened on", async ({ page }) => {
+    const base = await start({ kind: "token", token: TOKEN });
+    await page.goto(`${base}/studio/databases/default`);
+    await signIn(page, TOKEN);
+    await expectStudioLoaded(page);
+    await expect(page.getByRole("heading", { name: /default/, level: 1 })).toBeVisible();
+    await page.reload();
+    await expectStudioLoaded(page);
+    await expect(page.getByRole("heading", { name: /default/, level: 1 })).toBeVisible();
+    await expect(page.getByRole("heading", SIGN_IN)).toHaveCount(0);
+  });
+
+  test("sign out asks for the token again", async ({ page }) => {
+    const base = await start({ kind: "token", token: TOKEN });
+    await page.goto(`${base}/studio/`);
+    await signIn(page, TOKEN);
+    await expectStudioLoaded(page);
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(page.getByRole("heading", SIGN_IN)).toBeVisible();
+    expect(await page.evaluate(() => JSON.stringify(sessionStorage))).not.toContain(TOKEN);
+    await page.reload();
+    await expect(page.getByRole("heading", SIGN_IN)).toBeVisible();
   });
 });
 

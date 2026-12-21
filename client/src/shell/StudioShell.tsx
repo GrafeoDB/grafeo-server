@@ -1,6 +1,7 @@
 import { Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   AppShell,
+  Button,
   QueryTabs,
   ShortcutHelp,
   StatusBar,
@@ -14,6 +15,7 @@ import {
 import { useServer } from "../context/ServerContext";
 import { useWorkbench } from "../context/WorkbenchContext";
 import { CHARACTER_KEYS, useExplorer, type Explorer } from "./explorer";
+import SignIn from "./SignIn";
 import StudioSidebar from "./StudioSidebar";
 import { EditorArea, InspectorArea, MainArea, ResultsArea } from "./Workbench";
 import { languageName, modelName, resultLine } from "./format";
@@ -71,10 +73,24 @@ function StudioStatus({ explorer }: { explorer: Explorer }) {
 export default function StudioShell() {
   const { pathname } = useLocation();
   const navigate = useNavigate();
-  const { health } = useServer();
+  const { health, tokenSignIn, signOut } = useServer();
   const wb = useWorkbench();
   const explorer = useExplorer();
   const onWorkbench = pathname === "/";
+
+  // A server that takes tokens asks for one before the Studio shows anything it would load with it. Until /health
+  // says whether it does, nothing shows: a page would ask the API, and a token server would refuse it.
+  if (tokenSignIn.waiting) return null;
+  if (tokenSignIn.needed) {
+    return (
+      <AppShell
+        variant="workbench"
+        top={<TopBar appName="Grafeo Studio" version={health?.version} />}
+        page={<SignIn />}
+        status={<StatusBar start={<StatusItem>Not signed in</StatusItem>} end={<StatusItem>{window.location.host}</StatusItem>} />}
+      />
+    );
+  }
 
   const top = (
     <TopBar
@@ -97,6 +113,13 @@ export default function StudioShell() {
         />
       }
       help={<ShortcutHelp shortcuts={[...SHORTCUTS, ...explorer.keys.shortcuts]} characterKeys={CHARACTER_KEYS} />}
+      actions={
+        tokenSignIn.signedIn ? (
+          <Button size="sm" variant="ghost" onClick={signOut}>
+            Sign out
+          </Button>
+        ) : undefined
+      }
     />
   );
 

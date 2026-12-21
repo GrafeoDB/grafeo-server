@@ -19,6 +19,7 @@ import type {
   TokenResponse,
   CreateTokenRequest,
 } from "../types/api";
+import { readStored, removeStored, writeStored } from "../storage";
 
 export class GrafeoApiError extends Error {
   constructor(
@@ -56,19 +57,31 @@ export function refusedKind(err: unknown): RefusedKind | null {
   return null;
 }
 
-let authToken: string | null = null;
+const TOKEN_KEY = "grafeo-studio-token";
 
-/** Set a Bearer token for all subsequent API requests. Pass null to clear. */
+/** The API token the Studio signed in with: kept for this browser tab's session only, never in localStorage or a URL. */
+let authToken: string | null = readStored(TOKEN_KEY, "session");
+
+/** Set a Bearer token for all subsequent API requests, kept for the tab's session. Pass null to clear. */
 export function setAuthToken(token: string | null): void {
   authToken = token;
+  if (token) writeStored(TOKEN_KEY, token, "session");
+  else removeStored(TOKEN_KEY, "session");
 }
 
-async function request<T>(
-  path: string,
-  options: RequestInit = {},
-  /** Reads the body's text; JSON.parse unless the endpoint needs more. */
-  read: (text: string) => unknown = JSON.parse,
-): Promise<T> {
+export function hasAuthToken(): boolean {
+  return authToken !== null;
+}
+
+let unauthenticated: (() => void) | null = null;
+
+/** Called on every 401 the server does not explain, so the Studio can ask for a token. */
+export function onUnauthenticated(listener: (() => void) | null): void {
+  unauthenticated = listener;
+}
+
+/** A fetch with the Studio's headers, throwing a `GrafeoApiError` for an answer that is not ok. */
+async function call(path: string, options: RequestInit = {}): Promise<Response> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     // Says the call is the Studio's own, so a refusal carries the Basic challenge the browser answers with its login
@@ -76,13 +89,16 @@ async function request<T>(
     "X-Grafeo-Studio": "1",
     ...options.headers as Record<string, string>,
   };
-  if (authToken) {
-    headers["Authorization"] = `Bearer ${authToken}`;
+  const sentWith = authToken;
+  if (sentWith && !headers["Authorization"]) {
+    headers["Authorization"] = `Bearer ${sentWith}`;
   }
   const res = await fetch(path, { ...options, headers });
   if (!res.ok) {
     const body: { error?: unknown; detail?: unknown } = await res.json().catch(() => ({}));
     const detail = typeof body.detail === "string" && body.detail ? body.detail : null;
+    // A refusal of a call sent before the sign-in says nothing about the token held now
+    if (res.status === 401 && detail === null && sentWith === authToken) unauthenticated?.();
     // HTTP/2 has no reason phrase, so the status code is the last resort.
     const fallback = res.statusText || `HTTP ${res.status}`;
     throw new GrafeoApiError(
@@ -92,6 +108,16 @@ async function request<T>(
       detail !== null,
     );
   }
+  return res;
+}
+
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  /** Reads the body's text; JSON.parse unless the endpoint needs more. */
+  read: (text: string) => unknown = JSON.parse,
+): Promise<T> {
+  const res = await call(path, options);
   // 204 No Content and any other empty body: don't try to parse JSON.
   // Endpoints like POST /admin/{db}/restore/epoch return 204 on success;
   // calling res.json() on an empty body throws SyntaxError and the call
@@ -104,6 +130,17 @@ async function request<T>(
 
 export const api = {
   health: () => request<HealthResponse>("/health"),
+
+  /** Whether the server takes `token`: any answer but a 401 means it does (a 403 only limits what it may do). */
+  checkToken: (token: string) =>
+    call("/db", { headers: { Authorization: `Bearer ${token}` } }).then(
+      () => true,
+      (err: unknown) => {
+        if (err instanceof GrafeoApiError && err.status === 403) return true;
+        if (err instanceof GrafeoApiError && err.status === 401) return false;
+        throw err;
+      },
+    ),
 
   // `paramsJson` writes a parameter's bigint (an integer past 2^53) as its digits, where `JSON.stringify` throws, and
   // `parseParamsJson` reads a result's integer past 2^53 as a bigint, where `res.json()` would round it

@@ -17,14 +17,14 @@ Pure Rust, single binary. Available in four tiers to match different deployment 
 ### Docker Hub
 
 ```bash
-# Standard - HTTP + Studio UI, all query languages
+# Standard: HTTP + Studio UI, all query languages
 docker run -p 7474:7474 -e GRAFEO_AUTH_TOKEN=my-secret-token grafeo/grafeo-server
 
-# With persistent storage (args replace the image CMD, so pass --host explicitly)
-docker run -p 7474:7474 -e GRAFEO_AUTH_TOKEN=my-secret-token -v grafeo-data:/data grafeo/grafeo-server --host 0.0.0.0 --data-dir /data
+# With persistent storage
+docker run -p 7474:7474 -e GRAFEO_AUTH_TOKEN=my-secret-token -v grafeo-data:/data grafeo/grafeo-server
 ```
 
-The images listen on `0.0.0.0`, so they refuse to start without credentials: set `GRAFEO_AUTH_TOKEN` (or `GRAFEO_AUTH_USER` and `GRAFEO_AUTH_PASSWORD`), or `GRAFEO_ALLOW_UNAUTHENTICATED=true` to accept unauthenticated access (for a trusted network only).
+The images listen on `0.0.0.0`, so they refuse to start without credentials: set `GRAFEO_AUTH_TOKEN` (or `GRAFEO_AUTH_USER` and `GRAFEO_AUTH_PASSWORD`), or `GRAFEO_ALLOW_UNAUTHENTICATED=true` to accept unauthenticated access (for a trusted network only). With a token alone, the Studio asks for the token when it opens; with a user and password, the browser asks for the login.
 
 Four image tiers are available. Sizes are the compressed download for amd64.
 
@@ -64,7 +64,7 @@ GRAFEO_AUTH_TOKEN=my-secret-token docker compose up -d
 
 `docker-compose.yml` runs the published `grafeo/grafeo-server:latest` with a named `grafeo-data` volume. It forwards `GRAFEO_AUTH_TOKEN`, `GRAFEO_AUTH_USER`, `GRAFEO_AUTH_PASSWORD` and `GRAFEO_ALLOW_UNAUTHENTICATED` from the shell or a `.env` file. To run a local build, `docker build -t grafeo/grafeo-server:latest .` first.
 
-The server is available at `http://localhost:7474`. Web UI at `http://localhost:7474/studio/`.
+The server is available at `http://localhost:7474`. Web UI at `http://localhost:7474/studio/`, which asks for the token.
 
 ### From source
 
@@ -498,7 +498,7 @@ Included in the default build and every image (feature `auth`). A server on a no
 | `GRAFEO_PUBLIC_METRICS` | `--public-metrics` | `false` | Serve `/metrics` without credentials when auth is on |
 | `GRAFEO_TOKEN_STORE_PATH` | `--token-store-path` | `{data-dir}/tokens.json` | Token store for the API tokens of `/admin/tokens`. The default applies when credentials and `--data-dir` are set; otherwise there is no store unless this flag names one |
 
-When an auth token is set, all API endpoints require `Authorization: Bearer <token>` or `X-API-Key: <token>`. `/health` and `/studio/` are exempt, and `/metrics` too with `--public-metrics` (`GRAFEO_PUBLIC_METRICS`); otherwise a Prometheus scrape sends the token (`authorization` in its scrape config).
+When an auth token is set, all API endpoints require `Authorization: Bearer <token>` or `X-API-Key: <token>`. `/health`, `/ready` and the API docs (`/api/docs`, `/api/openapi.json`, whose Authorize button takes the credentials) are exempt, and `/metrics` too with `--public-metrics` (`GRAFEO_PUBLIC_METRICS`); otherwise a Prometheus scrape sends the token (`authorization` in its scrape config). On a server with a token and no user and password, the Studio's pages load without the token and the Studio asks for it, keeping it in the browser tab until the tab closes or Sign out; with a user and password, the Studio's pages need the login, which the browser asks for.
 
 A browser page from another origin can't write (POST, PUT, PATCH, DELETE) or open the WebSocket, with or without credentials, unless `--cors-origins` lists its origin; such a request gets 403 `cross_site_request`. With `--cors-origins '*'` another origin writes only on a server with credentials, and only with a bearer token or `X-API-Key` it sets itself, never with a Basic login the browser has cached; it opens the WebSocket only when listed. Non-browser clients and Studio are unaffected by this rule.
 

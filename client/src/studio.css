@@ -410,6 +410,11 @@ body {
   color: var(--gu-foreground);
 }
 
+/* The token sign-in: one field and its action, at a form's width */
+.st-signin {
+  max-width: 520px;
+}
+
 /* Restore to a point in time: the epoch, the backups to pick it from, the action */
 .st-epoch-form {
   max-width: 520px;
