@@ -681,6 +681,10 @@ The `/health` endpoint reports which features are compiled into the running serv
 }
 ```
 
+## Upgrading to 0.6.4
+
+A database that 0.6.4 has written opens in 0.6.4 or later only. At its first checkpoint under 0.6.4 the engine keeps the 0.6.3 file beside it as `data.grafeo.pre-0.6.4`, with its WAL as `data.grafeo.pre-0.6.4.wal`; that copy is the one 0.6.3 opens, without the changes made since. `POST /db` refuses a name whose directory still holds such a copy.
+
 ## Upgrading to 0.6
 
 A 0.6 server migrates a 0.5.x data directory on its first read-write start and 0.5.x can't open the result, so back up first; the steps, the way back and the changed query results are in [Upgrading to 0.6](https://docs.grafeo.dev/get-started/upgrading/0.6/).
