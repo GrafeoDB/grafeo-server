@@ -61,13 +61,20 @@ function DatabaseDetails({ name }: { name: string }) {
   const [info] = useLoaded(() => api.db.info(name), [name, tick]);
   const [stats] = useLoaded(() => api.db.stats(name), [name, tick]);
   const [wal] = useLoaded(() => api.admin.walStatus(name), [name, tick]);
+  // /health says whether the server keeps backups, so one without --backup-dir is not asked (and logs no 400); until
+  // it answers, the list waits
+  const keepsBackups = server.health ? server.health.backups !== false : undefined;
   const [backups, reloadBackups] = useLoaded(
     () =>
-      api.backup.list(name).catch((err: unknown) => {
-        if (notConfigured(err)) return null;
-        throw err;
-      }),
-    [name, tick],
+      keepsBackups === undefined
+        ? new Promise<never>(() => {})
+        : keepsBackups
+          ? api.backup.list(name).catch((err: unknown) => {
+              if (notConfigured(err)) return null;
+              throw err;
+            })
+          : Promise.resolve(null),
+    [name, tick, keepsBackups],
   );
   const persistent = summary?.persistent ?? (info.state === "ready" && info.data.persistent);
   const [tiers, reloadTiers] = useLoaded(
@@ -540,7 +547,7 @@ function DatabaseDetails({ name }: { name: string }) {
                     .delete(name)
                     .then(() => {
                       forgetLabelStyles(name);
-                      server.refreshDatabases();
+                      server.forgetDatabase(name);
                       navigate("/databases", { replace: true });
                     })
                     .catch(failed),

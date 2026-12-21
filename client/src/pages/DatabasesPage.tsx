@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Button, DataTable, Page, type DataColumn } from "@grafeo-db/ui";
 import { api, refusedKind } from "../api/client";
@@ -18,9 +18,14 @@ export default function DatabasesPage() {
   const [creating, setCreating] = useState(false);
   const host = window.location.host;
 
+  // Opened, the page asks for the list again: databases made or filled elsewhere show
+  const { refreshDatabases } = server;
+  useEffect(() => refreshDatabases(), [refreshDatabases]);
+
   // Sizes come from each database's stats; a database whose stats the server refuses keeps its counts, and one whose
-  // stats fail otherwise is named with the reason.
+  // stats fail otherwise is named with the reason. They are asked again when the list's names or counts change.
   const names = databases.state === "ready" ? databases.data.map((d) => d.name).join("\n") : "";
+  const listed = databases.state === "ready" ? databases.data : null;
   const [stats] = useLoaded(async () => {
     const byName = new Map<string, DatabaseStatsResponse>();
     const failed: string[] = [];
@@ -36,7 +41,7 @@ export default function DatabasesPage() {
       ),
     );
     return { byName, failed: failed.sort() };
-  }, [names]);
+  }, [names, listed]);
 
   const rows: Row[] = useMemo(() => {
     if (databases.state !== "ready") return [];

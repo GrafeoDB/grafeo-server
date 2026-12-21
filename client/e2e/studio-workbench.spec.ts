@@ -137,6 +137,12 @@ test("saves a query and lists it under Saved queries", async ({ page }) => {
 });
 
 test("creates a database with a name alone, queries it, and deletes it", async ({ page }) => {
+  // No request fails along the way: backups are off on this server, so they are not asked for, and the database is
+  // not asked for once it is deleted.
+  const failed: string[] = [];
+  page.on("response", (res) => {
+    if (res.status() >= 400) failed.push(`${res.request().method()} ${new URL(res.url()).pathname} ${res.status()}`);
+  });
   await open(page, "/studio/databases");
   await page.getByRole("button", { name: "New database" }).click();
   const dialog = page.getByRole("dialog", { name: "New database" });
@@ -157,10 +163,29 @@ test("creates a database with a name alone, queries it, and deletes it", async (
   const destroy = confirm.getByRole("button", { name: "Delete database" });
   await expect(destroy).toBeDisabled();
   await confirm.getByRole("textbox").fill("hooli");
+  const sized = page.waitForResponse((res) => new URL(res.url()).pathname === "/db/default/stats");
   await destroy.click();
 
   await expect(page.getByRole("heading", { name: "Databases", level: 1 })).toBeVisible();
   await expect(list.getByRole("button", { name: "hooli", exact: true })).toHaveCount(0);
+  // The databases page asked for the sizes of those still there, and only those
+  await sized;
+  expect(failed).toEqual([]);
+});
+
+test("databases made elsewhere show when the Studio is looked at again", async ({ page }) => {
+  await open(page);
+  const list = page.getByRole("list", { name: "Databases" });
+  await page.request.post(`${server!.base}/db`, { data: { name: "made-elsewhere" } });
+  await page.request.post(`${server!.base}/query`, { data: { query: SEED } });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(list.getByRole("button", { name: "made-elsewhere", exact: true })).toBeVisible();
+  await expect(list.getByRole("button", { name: "default", exact: true })).toContainText("2 n · 1 e");
+
+  // The Databases page asks again when it opens
+  await page.request.post(`${server!.base}/db`, { data: { name: "made-later" } });
+  await page.getByRole("list", { name: "Studio" }).getByRole("button", { name: "Databases", exact: true }).click();
+  await expect(page.getByRole("table", { name: "Databases" }).getByText("made-later")).toBeVisible();
 });
 
 test("remembers the theme across a reload", async ({ page }) => {

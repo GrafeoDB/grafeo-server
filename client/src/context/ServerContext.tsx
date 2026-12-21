@@ -21,6 +21,8 @@ export interface ServerContextValue {
   reachable: boolean | null;
   databases: Loaded<DatabaseSummary[]>;
   refreshDatabases(): void;
+  /** Drops a deleted database from the list at once, so nothing asks for it before the new list arrives. */
+  forgetDatabase(name: string): void;
   /** The database queries run on. */
   activeDatabase: string;
   selectDatabase(name: string): void;
@@ -70,6 +72,23 @@ export function ServerProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     onUnauthenticated(() => setUnauthenticated(true));
     return () => onUnauthenticated(null);
+  }, []);
+
+  // Databases made, filled or deleted elsewhere show when the Studio is looked at again: no polling. Switching back to
+  // the browser tab fires both events, so a second one within a moment is skipped.
+  useEffect(() => {
+    let last = 0;
+    const refresh = () => {
+      if (document.visibilityState !== "visible" || Date.now() - last < 1000) return;
+      last = Date.now();
+      setDatabasesTick((t) => t + 1);
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
   }, []);
 
   useEffect(() => {
@@ -152,6 +171,10 @@ ${schemaTick}`;
   }, []);
 
   const refreshDatabases = useCallback(() => setDatabasesTick((t) => t + 1), []);
+  const forgetDatabase = useCallback((name: string) => {
+    setDatabases((prev) => (prev.state === "ready" ? { ...prev, data: prev.data.filter((d) => d.name !== name) } : prev));
+    setDatabasesTick((t) => t + 1);
+  }, []);
   const refreshSchema = useCallback(() => setSchemaTick((t) => t + 1), []);
 
   const activeModel = useMemo(() => {
@@ -187,6 +210,7 @@ ${schemaTick}`;
       reachable,
       databases,
       refreshDatabases,
+      forgetDatabase,
       activeDatabase,
       selectDatabase,
       activeModel,
@@ -199,7 +223,7 @@ ${schemaTick}`;
       signOut,
     }),
     [
-      health, reachable, databases, refreshDatabases, activeDatabase, selectDatabase, activeModel, schema,
+      health, reachable, databases, refreshDatabases, forgetDatabase, activeDatabase, selectDatabase, activeModel, schema,
       refreshSchema, tokens, refreshTokens, tokenSignIn, signIn, signOut,
     ],
   );
