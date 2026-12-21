@@ -240,3 +240,103 @@ fn cors_origins_are_checked_before_the_server_starts() {
         assert!(err.contains("--cors-origins"), "{bad:?}: {err}");
     }
 }
+
+/// The binary with the `GRAFEO_*` environment of the test runner removed.
+fn server() -> std::process::Command {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_grafeo-server"));
+    for (key, _) in std::env::vars() {
+        if key.starts_with("GRAFEO_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
+fn output_text(out: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// Compose forwards `GRAFEO_AUTH_TOKEN=${GRAFEO_AUTH_TOKEN:-}`: an empty value is
+/// no credential, so the image refuses to start (it started healthy with a token
+/// store and refused every request), names the variable, and opens no database.
+#[test]
+fn an_empty_token_variable_is_refused_before_any_database_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = server()
+        .env("GRAFEO_AUTH_TOKEN", "")
+        .env("GRAFEO_AUTH_USER", "")
+        .env("GRAFEO_AUTH_PASSWORD", "")
+        .args(["--host", "0.0.0.0", "--port", "0", "--data-dir"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    let text = output_text(&out);
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(text.contains("GRAFEO_AUTH_TOKEN"), "{text}");
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "nothing opened"
+    );
+}
+
+/// A log level the filter cannot read is refused with a message; the logger it
+/// built dropped every line, so the server exited 2 without a word.
+#[test]
+fn a_bad_log_level_is_said() {
+    let out = server()
+        .env_remove("RUST_LOG")
+        .args(["--port", "0", "--log-level", "verbose"])
+        .output()
+        .unwrap();
+    let text = output_text(&out);
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(text.contains("--log-level"), "{text}");
+}
+
+/// A build without TLS refuses the TLS flags, where it served plain HTTP.
+#[cfg(not(feature = "tls"))]
+#[test]
+fn tls_flags_need_a_tls_build() {
+    let out = server()
+        .args([
+            "--port",
+            "0",
+            "--tls-cert",
+            "cert.pem",
+            "--tls-key",
+            "key.pem",
+        ])
+        .output()
+        .unwrap();
+    let text = output_text(&out);
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(text.contains("`tls` feature"), "{text}");
+}
+
+/// A port in use is an error that names it, not a panic.
+#[cfg(feature = "http")]
+#[test]
+fn a_port_in_use_is_said() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let out = server()
+        .args(["--port", &port, "--log-level", "error"])
+        .output()
+        .unwrap();
+    let text = output_text(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(&format!("port {port}")), "{text}");
+    assert!(!text.contains("panicked"), "{text}");
+}
+
+#[test]
+fn localhost_is_a_host() {
+    let c = config(&["--host", "localhost"]);
+    assert!(c.check_exposure(false).is_ok());
+    assert!(c.host_ip().unwrap().is_loopback());
+}

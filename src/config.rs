@@ -2,13 +2,14 @@
 
 use clap::Parser;
 
-/// HTTP server for the Grafeo graph database.
+/// Server for the Grafeo graph database.
 #[derive(Parser, Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // every bool is an independent flag
 #[command(name = "grafeo-server", version, about)]
 pub struct Config {
-    /// Bind address for every transport. Loopback by default; a non-loopback
-    /// address needs credentials or --allow-unauthenticated.
+    /// Bind address for every transport: an IP address, or `localhost`. Loopback
+    /// by default; a non-loopback address needs credentials or
+    /// --allow-unauthenticated.
     #[arg(long, default_value = "127.0.0.1", env = "GRAFEO_HOST")]
     pub host: String,
 
@@ -25,7 +26,7 @@ pub struct Config {
     #[arg(long, env = "GRAFEO_DATA_DIR")]
     pub data_dir: Option<String>,
 
-    /// Open all databases in read-only mode (GRAFEO_READ_ONLY)
+    /// Open all databases in read-only mode.
     #[arg(long, default_value_t = false, env = "GRAFEO_READ_ONLY")]
     pub read_only: bool,
 
@@ -55,7 +56,7 @@ pub struct Config {
     /// Bearer token / API key for authentication. If set, non-exempt endpoints
     /// require `Authorization: Bearer <token>` or `X-API-Key: <token>`.
     #[cfg(feature = "auth")]
-    #[arg(long, env = "GRAFEO_AUTH_TOKEN")]
+    #[arg(long, env = "GRAFEO_AUTH_TOKEN", hide_env_values = true)]
     pub auth_token: Option<String>,
 
     /// Username for HTTP Basic authentication. Requires --auth-password.
@@ -65,7 +66,12 @@ pub struct Config {
 
     /// Password for HTTP Basic authentication. Requires --auth-user.
     #[cfg(feature = "auth")]
-    #[arg(long, env = "GRAFEO_AUTH_PASSWORD", requires = "auth_user")]
+    #[arg(
+        long,
+        env = "GRAFEO_AUTH_PASSWORD",
+        requires = "auth_user",
+        hide_env_values = true
+    )]
     pub auth_password: Option<String>,
 
     /// Let `/metrics` answer without credentials when auth is on, for
@@ -141,18 +147,25 @@ pub struct Config {
     #[arg(long, env = "GRAFEO_BACKUP_RETENTION")]
     pub backup_retention: Option<usize>,
 
-    /// Log level.
+    /// Log level (`error`, `warn`, `info`, `debug`, `trace`) or a filter such as
+    /// `info,grafeo_http=debug`. `RUST_LOG`, when set, takes its place.
     #[arg(long, default_value = "info", env = "GRAFEO_LOG_LEVEL")]
     pub log_level: String,
 
-    /// Log format: "pretty" (default, human-readable) or "json" (structured).
-    #[arg(long, default_value = "pretty", env = "GRAFEO_LOG_FORMAT")]
+    /// Log format: "pretty" (human-readable) or "json" (structured).
+    #[arg(
+        long,
+        default_value = "pretty",
+        env = "GRAFEO_LOG_FORMAT",
+        value_parser = ["pretty", "json"],
+        ignore_case = true
+    )]
     pub log_format: String,
 
     /// Trusted reverse-proxy IPs (comma-separated). X-Forwarded-For is only
     /// honored when the TCP peer matches one of these (rate limiting and the
     /// audit log's source IP); the rightmost untrusted entry is used.
-    /// Default: none — add 127.0.0.1 to trust a local proxy.
+    /// Default: none; add 127.0.0.1 to trust a local proxy.
     #[arg(long, env = "GRAFEO_TRUSTED_PROXIES", value_delimiter = ',')]
     pub trusted_proxies: Vec<String>,
 
@@ -176,9 +189,10 @@ pub struct Config {
     #[arg(long, default_value_t = 1000, env = "GRAFEO_MAX_BATCH_SIZE")]
     pub max_batch_size: usize,
 
-    /// Graceful shutdown timeout in seconds. Active sessions are drained
-    /// during this period before being force-rolled-back.
-    #[arg(long, default_value_t = 30, env = "GRAFEO_SHUTDOWN_TIMEOUT")]
+    /// Seconds a shutdown waits for requests still running before it stops
+    /// anyway. Open transactions are rolled back at once. The default stays
+    /// under the 10 s `docker stop` gives before it kills.
+    #[arg(long, default_value_t = 8, env = "GRAFEO_SHUTDOWN_TIMEOUT")]
     pub shutdown_timeout: u64,
 
     /// Rate limit: max requests per window per IP. 0 = disabled.
@@ -189,7 +203,8 @@ pub struct Config {
     #[arg(long, default_value_t = 60, env = "GRAFEO_RATE_LIMIT_WINDOW")]
     pub rate_limit_window: u64,
 
-    /// Path to TLS certificate file (PEM format). Enables HTTPS.
+    /// Path to TLS certificate file (PEM format). Enables HTTPS, and TLS on GWP
+    /// and Bolt. Needs a build with the `tls` feature (the `full` image).
     #[arg(long, env = "GRAFEO_TLS_CERT", requires = "tls_key")]
     pub tls_cert: Option<String>,
 
@@ -209,8 +224,8 @@ pub struct Config {
 
     /// Enable the audit log: JSON lines with failed authentication attempts
     /// (with source IP), refused requests and cross-site writes, token and
-    /// database lifecycle events, and — with --audit-data-changes — every
-    /// write statement that changed data.
+    /// database lifecycle events, and, with --audit-data-changes, every write
+    /// statement that changed data.
     #[arg(long, default_value_t = false, env = "GRAFEO_AUDIT")]
     pub audit: bool,
 
@@ -238,9 +253,60 @@ pub struct Config {
 }
 
 impl Config {
-    /// Parses configuration from CLI args and env vars.
+    /// Parses configuration from CLI args and env vars. An empty value counts as
+    /// unset: compose forwards `GRAFEO_AUTH_TOKEN=${GRAFEO_AUTH_TOKEN:-}` empty,
+    /// and an empty token must not pass for a credential.
     pub fn parse() -> Self {
-        <Self as Parser>::parse()
+        let mut config = <Self as Parser>::parse();
+        config.unset_empty();
+        config
+    }
+
+    fn unset_empty(&mut self) {
+        let mut paths = vec![
+            &mut self.data_dir,
+            &mut self.backup_dir,
+            &mut self.tls_cert,
+            &mut self.tls_key,
+            &mut self.audit_log_file,
+        ];
+        #[cfg(feature = "auth")]
+        paths.extend([
+            &mut self.auth_token,
+            &mut self.auth_user,
+            &mut self.auth_password,
+            &mut self.token_store_path,
+        ]);
+        for value in paths {
+            if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                *value = None;
+            }
+        }
+    }
+
+    /// Whether credentials are configured: a token, or a user and password.
+    #[cfg(feature = "auth")]
+    pub fn has_credentials(&self) -> bool {
+        self.auth_token.is_some() || (self.auth_user.is_some() && self.auth_password.is_some())
+    }
+
+    /// Whether credentials are configured: never, in a build without `auth`.
+    #[cfg(not(feature = "auth"))]
+    pub fn has_credentials(&self) -> bool {
+        false
+    }
+
+    /// The `--host` address: an IP address, or `localhost` for 127.0.0.1.
+    pub fn host_ip(&self) -> Result<std::net::IpAddr, String> {
+        if self.host.eq_ignore_ascii_case("localhost") {
+            return Ok(std::net::Ipv4Addr::LOCALHOST.into());
+        }
+        self.host.parse().map_err(|_| {
+            format!(
+                "invalid --host '{}': expected an IP address (such as 127.0.0.1 or 0.0.0.0) or localhost",
+                self.host
+            )
+        })
     }
 
     /// Returns true if TLS is configured.
@@ -266,15 +332,13 @@ impl Config {
     /// any other only with credentials configured (`has_credentials`) or
     /// `--allow-unauthenticated`. The error says how to proceed.
     pub fn check_exposure(&self, has_credentials: bool) -> Result<(), String> {
-        let host: std::net::IpAddr = self
-            .host
-            .parse()
-            .map_err(|_| format!("invalid --host '{}': expected an IP address", self.host))?;
+        let host = self.host_ip()?;
         if host.is_loopback() || has_credentials || self.allow_unauthenticated {
             return Ok(());
         }
         let credentials = if cfg!(feature = "auth") {
-            "set --auth-token (or --auth-user and --auth-password)"
+            "set --auth-token (GRAFEO_AUTH_TOKEN), or --auth-user and --auth-password \
+             (GRAFEO_AUTH_USER and GRAFEO_AUTH_PASSWORD)"
         } else {
             "use a build with the `auth` feature and set --auth-token"
         };

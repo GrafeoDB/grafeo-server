@@ -17,16 +17,47 @@ use tracing_subscriber::EnvFilter;
 async fn main() {
     let config = Config::parse();
 
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&config.log_level));
+    // RUST_LOG takes the place of --log-level when set; a bad --log-level is refused
+    // here, since the logger it would build drops every line, the error too.
+    let env_filter = match EnvFilter::try_from_default_env() {
+        Ok(filter) => filter,
+        Err(_) => log_filter(&config.log_level).unwrap_or_else(|e| {
+            eprintln!("error: invalid --log-level '{}': {e}", config.log_level);
+            std::process::exit(2);
+        }),
+    };
 
-    if config.log_format == "json" {
+    if config.log_format.eq_ignore_ascii_case("json") {
         tracing_subscriber::fmt()
             .with_env_filter(env_filter)
             .json()
             .init();
     } else {
-        tracing_subscriber::fmt().with_env_filter(env_filter).init();
+        use std::io::IsTerminal;
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_ansi(std::io::stdout().is_terminal())
+            .init();
+    }
+
+    // A build without TLS would otherwise serve plain HTTP to an operator who
+    // asked for HTTPS.
+    #[cfg(not(feature = "tls"))]
+    if config.tls_cert.is_some() || config.tls_key.is_some() {
+        tracing::error!(
+            "--tls-cert and --tls-key need a build with the `tls` feature (the `full` image); \
+             this build serves only plain connections, so it does not start"
+        );
+        std::process::exit(2);
+    }
+
+    // Before any database opens, so a refused start leaves the data directory as it was.
+    if let Err(msg) = config
+        .check_exposure(config.has_credentials())
+        .and_then(|()| config.check_cors_origins())
+    {
+        tracing::error!("{msg}");
+        std::process::exit(2);
     }
 
     #[cfg(feature = "replication")]
@@ -81,20 +112,19 @@ async fn main() {
         }
     };
 
-    #[cfg(feature = "auth")]
-    let has_credentials = service.auth().is_some_and(|a| a.is_enabled());
-    #[cfg(not(feature = "auth"))]
-    let has_credentials = false;
-    if let Err(msg) = config
-        .check_exposure(has_credentials)
-        .and_then(|()| config.check_cors_origins())
-    {
-        tracing::error!("{msg}");
-        std::process::exit(2);
-    }
-
     if config.read_only && config.data_dir.is_none() {
         tracing::warn!("Read-only mode has no effect without --data-dir");
+    }
+    // check_exposure passed, so a host that is not loopback has credentials or this flag
+    if config.allow_unauthenticated
+        && !config.has_credentials()
+        && config.host_ip().is_ok_and(|ip| !ip.is_loopback())
+    {
+        tracing::warn!(
+            host = %config.host,
+            "Listening without credentials (--allow-unauthenticated): anyone who can reach this \
+             address can read and change every database"
+        );
     }
 
     tracing::info!(
@@ -127,7 +157,9 @@ async fn main() {
     // -----------------------------------------------------------------
     #[cfg(all(any(feature = "gwp", feature = "bolt"), not(feature = "http")))]
     {
-        let host: std::net::IpAddr = config.host.parse().expect("invalid host");
+        let host = config
+            .host_ip()
+            .unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
 
         #[cfg(feature = "gwp")]
         let gwp_handle = {
@@ -139,7 +171,7 @@ async fn main() {
                 let backend = grafeo_gwp::GrafeoBackend::new(gwp_state);
                 tracing::info!(%gwp_addr, "GWP (gRPC) server ready (standalone)");
                 if let Err(e) = grafeo_gwp::serve(backend, gwp_addr, gwp_options).await {
-                    tracing::error!("GWP server error: {e}");
+                    listener_failed("GWP", gwp_addr, &*e);
                 }
             })
         };
@@ -155,7 +187,7 @@ async fn main() {
                     grafeo_boltr::GrafeoBackend::new(bolt_state).with_advertise_addr(bolt_addr);
                 tracing::info!(%bolt_addr, "BoltR server ready (standalone)");
                 if let Err(e) = grafeo_boltr::serve(backend, bolt_addr, bolt_options).await {
-                    tracing::error!("BoltR server error: {e}");
+                    listener_failed("Bolt", bolt_addr, &*e);
                 }
             })
         };
@@ -171,6 +203,7 @@ async fn main() {
 
         shutdown_audit(&service);
         tracing::info!("Grafeo Server shut down");
+        exit_if_a_listener_failed();
         return;
     }
 
@@ -179,8 +212,12 @@ async fn main() {
     // -----------------------------------------------------------------
     #[cfg(feature = "http")]
     {
-        let addr =
-            std::net::SocketAddr::new(config.host.parse().expect("invalid host"), config.port);
+        let addr = std::net::SocketAddr::new(
+            config
+                .host_ip()
+                .unwrap_or(std::net::Ipv4Addr::LOCALHOST.into()),
+            config.port,
+        );
 
         let features = detect_features();
 
@@ -246,9 +283,16 @@ async fn main() {
             app = studio.merge(app);
         }
 
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .expect("failed to bind");
+        let listener = match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => listener,
+            Err(e) => {
+                tracing::error!(
+                    "cannot listen on {addr}: {e}; is another server using port {}? Pick another with --port",
+                    addr.port()
+                );
+                std::process::exit(1);
+            }
+        };
         // The address bound, so the ready line names the port `--port 0` got.
         let addr = listener.local_addr().unwrap_or(addr);
 
@@ -263,7 +307,7 @@ async fn main() {
                 let backend = grafeo_gwp::GrafeoBackend::new(gwp_state);
                 tracing::info!(%gwp_addr, "GWP (gRPC) server ready");
                 if let Err(e) = grafeo_gwp::serve(backend, gwp_addr, gwp_options).await {
-                    tracing::error!("GWP server error: {e}");
+                    listener_failed("GWP", gwp_addr, &*e);
                 }
             })
         });
@@ -280,24 +324,33 @@ async fn main() {
                     grafeo_boltr::GrafeoBackend::new(bolt_state).with_advertise_addr(bolt_addr);
                 tracing::info!(%bolt_addr, "BoltR server ready");
                 if let Err(e) = grafeo_boltr::serve(backend, bolt_addr, bolt_options).await {
-                    tracing::error!("BoltR server error: {e}");
+                    listener_failed("Bolt", bolt_addr, &*e);
                 }
             })
         });
 
         #[cfg(feature = "tls")]
         if config.tls_enabled() {
-            let tls_config = grafeo_http::tls::load_rustls_config(
-                config.tls_cert.as_ref().unwrap(),
-                config.tls_key.as_ref().unwrap(),
+            let tls_config = match grafeo_http::tls::load_rustls_config(
+                config.tls_cert.as_deref().unwrap_or_default(),
+                config.tls_key.as_deref().unwrap_or_default(),
+            ) {
+                Ok(tls_config) => tls_config,
+                Err(e) => {
+                    tracing::error!("{e}");
+                    std::process::exit(1);
+                }
+            };
+
+            log_ready(&config, addr, scheme);
+
+            within_shutdown_timeout(
+                grafeo_http::tls::serve_tls(listener, tls_config, app, shutdown_signal()),
+                config.shutdown_timeout,
             )
-            .expect("failed to load TLS configuration");
+            .await;
 
-            tracing::info!(%addr, "Grafeo Server ready (HTTPS)");
-
-            grafeo_http::tls::serve_tls(listener, tls_config, app, shutdown_signal()).await;
-
-            drain_sessions(&service, config.shutdown_timeout).await;
+            close_sessions(&service);
 
             #[cfg(feature = "gwp")]
             if let Some(handle) = gwp_handle {
@@ -310,15 +363,19 @@ async fn main() {
 
             shutdown_audit(&service);
             tracing::info!("Grafeo Server shut down");
+            exit_if_a_listener_failed();
             return;
         }
 
-        tracing::info!(%addr, "Grafeo Server ready");
+        log_ready(&config, addr, scheme);
 
-        grafeo_http::serve(listener, app, shutdown_signal()).await;
+        within_shutdown_timeout(
+            grafeo_http::serve(listener, app, shutdown_signal()),
+            config.shutdown_timeout,
+        )
+        .await;
 
-        // Drain active sessions before final shutdown
-        drain_sessions(&service, config.shutdown_timeout).await;
+        close_sessions(&service);
 
         #[cfg(feature = "gwp")]
         if let Some(handle) = gwp_handle {
@@ -331,6 +388,7 @@ async fn main() {
 
         shutdown_audit(&service);
         tracing::info!("Grafeo Server shut down");
+        exit_if_a_listener_failed();
     }
 
     // If no transport is enabled, just warn and exit
@@ -338,6 +396,20 @@ async fn main() {
     {
         tracing::error!("No transport features enabled. Enable 'http', 'gwp', and/or 'bolt'.");
     }
+}
+
+/// The `--log-level` filter. A bare word must be a level: the filter reads any
+/// other word as a module name, which turns every line off.
+fn log_filter(level: &str) -> Result<EnvFilter, String> {
+    const LEVELS: [&str; 6] = ["off", "error", "warn", "info", "debug", "trace"];
+    let bare = !level.contains(['=', ',', ':']);
+    if bare && !LEVELS.iter().any(|l| l.eq_ignore_ascii_case(level.trim())) {
+        return Err(format!(
+            "expected one of {} or a filter such as info,grafeo_http=debug",
+            LEVELS.join(", ")
+        ));
+    }
+    EnvFilter::try_new(level).map_err(|e| e.to_string())
 }
 
 /// Detects compiled feature flags at build time.
@@ -514,10 +586,48 @@ fn shutdown_audit(service: &ServiceState) {
     }
 }
 
-/// Completes when the server is asked to stop: Ctrl+C (SIGINT), or on Unix
-/// SIGTERM, which `docker stop` and Kubernetes send to the container's PID 1.
+/// Set when a listener fails: the others stop as on a signal, and the process exits 1.
+#[cfg(any(feature = "http", feature = "gwp", feature = "bolt"))]
+static LISTENER_FAILED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
+
+/// Logs why a GWP or Bolt listener stopped, with every cause (tonic's own
+/// text is only "transport error"), and stops the server.
+#[cfg(any(feature = "gwp", feature = "bolt"))]
+fn listener_failed(name: &str, addr: std::net::SocketAddr, e: &dyn std::error::Error) {
+    let mut reason = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        reason.push_str(": ");
+        reason.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    tracing::error!("{name} listener on {addr} failed: {reason}; stopping the server");
+    LISTENER_FAILED.send_replace(true);
+}
+
+/// Exits 1 after a shutdown that a failed listener started, so a supervisor sees it.
+#[cfg(any(feature = "http", feature = "gwp", feature = "bolt"))]
+fn exit_if_a_listener_failed() {
+    if *LISTENER_FAILED.borrow() {
+        std::process::exit(1);
+    }
+}
+
+/// Completes when the server is asked to stop (see `signalled`), or a listener failed.
 #[cfg(any(feature = "http", feature = "gwp", feature = "bolt"))]
 async fn stop_requested() {
+    let mut failed = LISTENER_FAILED.subscribe();
+    tokio::select! {
+        () = signalled() => {}
+        _ = failed.wait_for(|failed| *failed) => {}
+    }
+}
+
+/// Completes on Ctrl+C (SIGINT), or on Unix SIGTERM, which `docker stop` and
+/// Kubernetes send to the container's PID 1.
+#[cfg(any(feature = "http", feature = "gwp", feature = "bolt"))]
+async fn signalled() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -540,39 +650,67 @@ async fn shutdown_signal() {
     tracing::info!("Shutdown signal received");
 }
 
-/// Drains active sessions before shutting down.
-///
-/// Waits up to `timeout_secs` for active sessions to complete, logging
-/// progress every 5 seconds. Any sessions still open after the timeout
-/// are force-removed (their transactions will be rolled back by drop).
-/// These are HTTP transaction sessions, so only HTTP builds have them.
+/// The ready line: where to open the server and the Studio, and how it asks for credentials.
 #[cfg(feature = "http")]
-async fn drain_sessions(service: &ServiceState, timeout_secs: u64) {
-    let start = std::time::Instant::now();
-    let timeout = std::time::Duration::from_secs(timeout_secs);
+fn log_ready(config: &Config, addr: std::net::SocketAddr, scheme: &str) {
+    // A wildcard bind is opened as localhost
+    let host = match addr.ip() {
+        ip if ip.is_unspecified() => "localhost".to_string(),
+        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+    };
+    let url = format!("{scheme}://{host}:{}", addr.port());
+    let auth = auth_mode(config);
+    #[cfg(feature = "studio")]
+    tracing::info!(%addr, auth, studio = %format!("{url}/studio/"), "Grafeo Server ready at {url}");
+    #[cfg(not(feature = "studio"))]
+    tracing::info!(%addr, auth, "Grafeo Server ready at {url}");
+}
 
-    loop {
-        let active = service.sessions().active_count();
-        if active == 0 {
-            tracing::info!("All sessions drained");
-            break;
+/// How the server asks for credentials, for the ready line.
+#[cfg(feature = "http")]
+fn auth_mode(config: &Config) -> &'static str {
+    #[cfg(feature = "auth")]
+    let (token, basic) = (
+        config.auth_token.is_some(),
+        config.auth_user.is_some() && config.auth_password.is_some(),
+    );
+    #[cfg(not(feature = "auth"))]
+    let (token, basic) = {
+        let _ = config;
+        (false, false)
+    };
+    match (token, basic) {
+        (true, true) => "token and basic",
+        (true, false) => "token",
+        (false, true) => "basic",
+        (false, false) => "none",
+    }
+}
+
+/// Serves until the server stops; after a stop request it waits at most
+/// `timeout_secs` for the requests still running.
+#[cfg(feature = "http")]
+async fn within_shutdown_timeout(server: impl std::future::Future<Output = ()>, timeout_secs: u64) {
+    tokio::pin!(server);
+    tokio::select! {
+        () = &mut server => {}
+        () = async {
+            stop_requested().await;
+            tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)).await;
+        } => {
+            tracing::warn!(timeout_secs, "Requests still running at the shutdown timeout; stopping without them");
         }
+    }
+}
 
-        if start.elapsed() >= timeout {
-            tracing::warn!(
-                active,
-                "Shutdown timeout reached, force-closing remaining sessions"
-            );
-            // Force cleanup: remove all expired and active sessions
-            service.sessions().clear_all();
-            break;
-        }
-
-        tracing::info!(
-            active,
-            remaining_secs = timeout.saturating_sub(start.elapsed()).as_secs(),
-            "Draining active sessions"
-        );
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+/// Rolls back the HTTP transactions still open: the listener is closed, so
+/// their clients can no longer commit them.
+#[cfg(feature = "http")]
+fn close_sessions(service: &ServiceState) {
+    let open = service.sessions().active_count();
+    if open > 0 {
+        service.sessions().clear_all();
+        tracing::info!(open, "Rolled back open transactions");
     }
 }
