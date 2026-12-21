@@ -1360,6 +1360,9 @@ async fn health_exempt_from_auth() {
 
     let resp = client.get(format!("{base}/health")).send().await.unwrap();
     assert_eq!(resp.status(), 200);
+    // A Kubernetes readiness probe sends no token either
+    let resp = client.get(format!("{base}/ready")).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
 }
 
 #[cfg(feature = "auth")]
