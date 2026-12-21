@@ -119,6 +119,29 @@ test("an example opens in a new tab when the active one holds text", async ({ pa
   await expect(editor(page)).toContainText("count(n)");
 });
 
+test("an example runs in the tab's language when it has a version in it", async ({ page }) => {
+  await open(page);
+  const language = page.getByRole("combobox", { name: "Query language" });
+  await language.click();
+  await page.getByRole("option", { name: "Cypher" }).click();
+  await page.getByRole("list", { name: "Examples" }).getByRole("button", { name: "Insert two people" }).click();
+  await expect(editor(page)).toContainText("CREATE (:Person");
+  await expect(language).toHaveText(/Cypher/);
+});
+
+test("an RDF database opens on SPARQL", async ({ page }) => {
+  await open(page);
+  await page.request.post(`${server!.base}/db`, { data: { name: "triples", database_type: "Rdf" } });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.getByRole("list", { name: "Databases" }).getByRole("button", { name: "triples", exact: true }).click();
+  await expect(page.getByRole("combobox", { name: "Query language" })).toHaveText(/SPARQL/);
+  await expect(editor(page)).toContainText("SELECT ?s ?p ?o WHERE");
+  // And back on a property graph, GQL
+  await page.getByRole("list", { name: "Databases" }).getByRole("button", { name: "default", exact: true }).click();
+  await expect(page.getByRole("combobox", { name: "Query language" })).toHaveText(/GQL/);
+  await expect(editor(page)).toContainText("MATCH (n) RETURN n LIMIT 25");
+});
+
 test("saves a query and lists it under Saved queries", async ({ page }) => {
   await open(page);
   await run(page, "MATCH (n) RETURN count(n) AS nodes");

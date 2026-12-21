@@ -758,6 +758,28 @@ async fn sidebar_examples() {
         body["rows"].as_array().unwrap().as_slice(),
         [] as [serde_json::Value; 0]
     );
+    // The Cypher versions the Studio runs in a Cypher tab
+    for query in [
+        "CREATE (:Person {name: 'Richard Hendricks'})-[:KNOWS]->(:Person {name: 'Jared Dunn'})",
+        "MATCH (n) RETURN n LIMIT 25",
+        "MATCH (a)-[r]->(b) RETURN a, r, b LIMIT 25",
+        "MATCH (n) RETURN count(n) AS nodes",
+        "MATCH (n) RETURN DISTINCT labels(n) AS labels",
+        "MATCH (p:Person {name: 'Richard Hendricks'})-[r]-(other) RETURN p, r, other",
+    ] {
+        let resp = client
+            .post(format!("{base}/query"))
+            .json(&json!({"query": query, "language": "cypher"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "{query}: {}",
+            resp.text().await.unwrap()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

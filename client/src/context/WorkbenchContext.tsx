@@ -179,6 +179,11 @@ function readTabStored(key: string): string | null {
 }
 
 const FIRST_QUERY = "MATCH (n) RETURN n LIMIT 25";
+/** The start query of each model's default language: a tab holding one (or nothing) follows the database's model. */
+const START_QUERIES: Partial<Record<LanguageId, string>> = {
+  gql: FIRST_QUERY,
+  sparql: "SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 25",
+};
 const NO_PARAMS: Params = {};
 
 export function WorkbenchProvider({ children }: { children: ReactNode }) {
@@ -343,6 +348,22 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   }, [rdf, health]);
   const fallback: LanguageId = rdf ? "sparql" : "gql";
   const language = languages.includes(activeTab.language) ? activeTab.language : fallback;
+
+  // An RDF database opens on SPARQL, a property graph on GQL: when the model changes, a tab still holding a start query
+  // (or nothing) takes the model's language, and its start query. Adjusted while rendering, as the database below.
+  const [shownRdf, setShownRdf] = useState(rdf);
+  if (shownRdf !== rdf) {
+    setShownRdf(rdf);
+    const current = texts[activeTab.id] ?? "";
+    const start = Object.values(START_QUERIES).includes(current);
+    if ((start || !current.trim()) && languages.includes(fallback)) {
+      if (start) setTexts((prev) => ({ ...prev, [activeTab.id]: START_QUERIES[fallback] ?? current }));
+      setTabState((prev) => ({
+        ...prev,
+        tabs: prev.tabs.map((t) => (t.id === activeTab.id ? { ...t, language: fallback } : t)),
+      }));
+    }
+  }
 
   const setLanguage = useCallback(
     (lang: LanguageId) =>
