@@ -61,7 +61,7 @@ The server is available at `http://localhost:7474`. Web UI at `http://localhost:
 ### From source
 
 ```bash
-# Build the web UI (optional, embedded at compile time)
+# Build the web UI first: the server embeds client/dist at compile time
 cd client && npm ci && npm run build && cd ..
 
 # Build and run (default: HTTP + Studio + all languages)
@@ -71,7 +71,7 @@ cargo run -- --data-dir ./data
 cargo run
 ```
 
-Building needs Rust 1.100.0 or newer. From source the server listens on `127.0.0.1` only. To serve other machines, pass `--host 0.0.0.0` with credentials (see [Authentication](#authentication)).
+Building needs Rust 1.100.0 or newer, `protoc` (the Protocol Buffers compiler, for GWP) and, for the web UI, Node.js 20.19+ or 22.12+ (Vite 8). The default build fails without `client/dist`; an empty folder (`mkdir -p client/dist`) builds a server whose `/studio/` answers 404. From source the server listens on `127.0.0.1` only. To serve other machines, pass `--host 0.0.0.0` with credentials (see [Authentication](#authentication)).
 
 ## API
 
@@ -580,11 +580,12 @@ A 0.6 server migrates a 0.5.x data directory on its first read-write start and 0
 ## Development
 
 ```bash
+mkdir -p client/dist         # The Rust build needs it: build the web UI, or leave it empty
 cargo build                  # Debug build
 cargo test                   # Run tests (default features)
-cargo test --features auth   # Run tests including auth tests
 cargo fmt --all -- --check   # Check formatting
 cargo clippy --all-targets -- -D warnings  # Lint
+cargo clippy --workspace --all-targets --all-features -- -D warnings  # Lint every feature
 cargo deny check             # License/advisory audit
 ```
 
