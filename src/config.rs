@@ -257,7 +257,24 @@ impl Config {
     /// unset: compose forwards `GRAFEO_AUTH_TOKEN=${GRAFEO_AUTH_TOKEN:-}` empty,
     /// and an empty token must not pass for a credential.
     pub fn parse() -> Self {
-        let mut config = <Self as Parser>::parse();
+        use clap::{CommandFactory, FromArgMatches};
+        // clap counts a set but empty variable as given, also for `requires`
+        // (`GRAFEO_AUTH_PASSWORD=` alone asked for --auth-user), so such a
+        // variable is no flag's source.
+        let mut command = Self::command().mut_args(|arg| {
+            let empty = arg
+                .get_env()
+                .and_then(std::env::var_os)
+                .is_some_and(|value| value.to_string_lossy().trim().is_empty());
+            if empty {
+                arg.env(None::<&'static str>)
+            } else {
+                arg
+            }
+        });
+        let mut matches = command.get_matches_mut();
+        let mut config = Self::from_arg_matches_mut(&mut matches)
+            .unwrap_or_else(|e| e.format(&mut command).exit());
         config.unset_empty();
         config
     }
@@ -284,10 +301,13 @@ impl Config {
         }
     }
 
-    /// Whether credentials are configured: a token, or a user and password.
+    /// Whether credentials are configured: a token, a user and password, or a
+    /// token store, whose tokens every request then needs.
     #[cfg(feature = "auth")]
     pub fn has_credentials(&self) -> bool {
-        self.auth_token.is_some() || (self.auth_user.is_some() && self.auth_password.is_some())
+        self.auth_token.is_some()
+            || (self.auth_user.is_some() && self.auth_password.is_some())
+            || self.token_store_path.is_some()
     }
 
     /// Whether credentials are configured: never, in a build without `auth`.

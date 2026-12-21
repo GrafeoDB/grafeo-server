@@ -673,7 +673,7 @@ fn log_ready(config: &Config, addr: std::net::SocketAddr, scheme: &str) {
 fn auth_mode(config: &Config) -> &'static str {
     #[cfg(feature = "auth")]
     let (token, basic) = (
-        config.auth_token.is_some(),
+        config.auth_token.is_some() || config.token_store_path.is_some(),
         config.auth_user.is_some() && config.auth_password.is_some(),
     );
     #[cfg(not(feature = "auth"))]

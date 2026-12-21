@@ -284,6 +284,33 @@ fn an_empty_token_variable_is_refused_before_any_database_opens() {
     );
 }
 
+/// A token store is credentials: every request then needs one of its tokens.
+#[cfg(feature = "auth")]
+#[test]
+fn a_token_store_counts_as_credentials() {
+    let c = config(&["--host", "0.0.0.0", "--token-store-path", "tokens.json"]);
+    assert!(c.has_credentials());
+    assert!(c.check_exposure(c.has_credentials()).is_ok());
+}
+
+/// An empty variable is unset before clap checks which flags need which:
+/// `GRAFEO_AUTH_PASSWORD=` alone asked for --auth-user, `GRAFEO_TLS_CERT=`
+/// alone for --tls-key, and `GRAFEO_PORT=` was no number.
+#[test]
+fn an_empty_variable_asks_for_no_other_flag() {
+    let out = server()
+        .env("GRAFEO_AUTH_PASSWORD", "")
+        .env("GRAFEO_TLS_CERT", "")
+        .env("GRAFEO_PORT", "")
+        .args(["--host", "0.0.0.0", "--log-level", "error"])
+        .output()
+        .unwrap();
+    let text = output_text(&out);
+    // Past the parse: the exposure check refuses, as without the variables.
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(text.contains("--allow-unauthenticated"), "{text}");
+}
+
 /// A log level the filter cannot read is refused with a message; the logger it
 /// built dropped every line, so the server exited 2 without a word.
 #[test]
