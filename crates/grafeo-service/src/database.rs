@@ -524,18 +524,31 @@ impl DatabaseManager {
     fn open_all(self) -> Result<Self, ServiceError> {
         let mgr = self;
         if let Some(ref dir) = mgr.data_dir {
-            std::fs::create_dir_all(dir).expect("failed to create data directory");
+            std::fs::create_dir_all(dir).map_err(|e| {
+                ServiceError::Unavailable(format!(
+                    "cannot create the data directory {}: {e}",
+                    dir.display()
+                ))
+            })?;
 
             // Migration: old flat layout had `{data_dir}/grafeo.db` directly.
             // Skip in read-only mode: can't rename on read-only mounts.
             let old_flat = dir.join("grafeo.db");
             if !mgr.read_only && old_flat.exists() {
                 let new_dir = dir.join("default");
-                std::fs::create_dir_all(&new_dir).expect("failed to create default db directory");
+                std::fs::create_dir_all(&new_dir).map_err(|e| {
+                    ServiceError::Unavailable(format!("cannot create {}: {e}", new_dir.display()))
+                })?;
                 let new_path = new_dir.join("data.grafeo");
                 if !new_path.exists() {
                     tracing::info!("Migrating old flat layout to default/data.grafeo");
-                    std::fs::rename(&old_flat, &new_path).expect("failed to migrate database file");
+                    std::fs::rename(&old_flat, &new_path).map_err(|e| {
+                        ServiceError::Unavailable(format!(
+                            "cannot move {} to {}: {e}",
+                            old_flat.display(),
+                            new_path.display()
+                        ))
+                    })?;
                     let old_wal = dir.join("grafeo.db.wal");
                     if old_wal.exists() {
                         let new_wal = new_dir.join("data.grafeo.wal");
@@ -609,7 +622,10 @@ impl DatabaseManager {
                                 Ok(db) => {
                                     let metadata =
                                         stored_metadata.unwrap_or_else(|| DatabaseMetadata {
-                                            database_type: format!("{}", db.graph_model()),
+                                            database_type: db
+                                                .graph_model()
+                                                .to_string()
+                                                .to_lowercase(),
                                             storage_mode: "persistent".to_string(),
                                             backward_edges: true,
                                             threads: std::thread::available_parallelism()
@@ -648,17 +664,28 @@ impl DatabaseManager {
                     .iter()
                     .map(|path| path.display().to_string())
                     .collect();
-                assert!(
-                    leftovers.is_empty(),
-                    "refusing to create an empty default database: found {} from an earlier one that did not open. Check the server log for the reason (an interrupted epoch restore, options.json, a lock), fix or move these files, then start again",
-                    leftovers.join(", ")
-                );
-                std::fs::create_dir_all(&default_dir)
-                    .expect("failed to create default db directory");
+                if !leftovers.is_empty() {
+                    return Err(ServiceError::Unavailable(format!(
+                        "refusing to create an empty default database: found {} from an earlier one that did not open. Check the server log for the reason (an interrupted epoch restore, options.json, a lock, a file written by a newer version), fix or move these files, then start again",
+                        leftovers.join(", ")
+                    )));
+                }
+                std::fs::create_dir_all(&default_dir).map_err(|e| {
+                    ServiceError::Unavailable(format!(
+                        "cannot create {}: {e}",
+                        default_dir.display()
+                    ))
+                })?;
                 let db_path = default_dir.join("data.grafeo");
                 tracing::info!("Creating default persistent database");
-                let db = GrafeoDB::with_config(mgr.capture(Config::persistent(&db_path)))
-                    .expect("failed to create default db");
+                let db = GrafeoDB::with_config(mgr.capture(Config::persistent(&db_path))).map_err(
+                    |e| {
+                        ServiceError::Unavailable(format!(
+                            "cannot create the default database {}: {e}",
+                            db_path.display()
+                        ))
+                    },
+                )?;
                 mgr.databases.insert(
                     "default".to_string(),
                     Arc::new(DatabaseEntry::new(
@@ -677,8 +704,11 @@ impl DatabaseManager {
                 "default".to_string(),
                 Arc::new(DatabaseEntry::new(
                     Arc::new(
-                        GrafeoDB::with_config(mgr.capture(Config::in_memory()))
-                            .expect("failed to create default db"),
+                        GrafeoDB::with_config(mgr.capture(Config::in_memory())).map_err(|e| {
+                            ServiceError::Unavailable(format!(
+                                "cannot create the default database: {e}"
+                            ))
+                        })?,
                     ),
                     DatabaseMetadata::default(),
                 )),
