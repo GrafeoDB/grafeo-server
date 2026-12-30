@@ -57,7 +57,7 @@ The images take their settings from the environment: `GRAFEO_HOST=0.0.0.0` and `
 
 The healthcheck of the standard and full images calls `/health` on `GRAFEO_PORT` (over HTTPS when the server has a certificate), so change the HTTP port with `-e GRAFEO_PORT=8080`, not `--port 8080`, or the container reports unhealthy. The gwp and bolt images check that `GRAFEO_GWP_PORT` or `GRAFEO_BOLT_PORT` accepts a connection.
 
-Each release is also tagged with its version: `grafeo-server:<version>` for standard and `<version>-gwp`, `<version>-bolt` and `<version>-full` for the others (for example `grafeo-server:0.6.4-full`).
+Each release is also tagged with its version: `grafeo-server:<version>` for standard and `<version>-gwp`, `<version>-bolt` and `<version>-full` for the others (for example `grafeo-server:0.6.5-full`).
 
 See [grafeo/grafeo-server on Docker Hub](https://hub.docker.com/r/grafeo/grafeo-server) for all available tags.
 
@@ -676,7 +676,7 @@ The `/health` endpoint reports which features are compiled into the running serv
 ```json
 {
   "status": "ok",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "features": {
     "languages": ["gql", "cypher", "sparql", "gremlin", "graphql", "sql-pgq"],
     "engine": ["parallel", "wal", "spill", "mmap", "grafeo-file", "spatial"],
@@ -685,6 +685,10 @@ The `/health` endpoint reports which features are compiled into the running serv
   "auth": {"credentials": true, "token_store": true}
 }
 ```
+
+## Upgrading to 0.6.5
+
+grafeo 0.6.5 checks queries more strictly, so a query that ran on 0.6.4 can fail or return other rows: among others, a misspelled name in a subquery, a null in a `MERGE` pattern and a `CAST` of text that is no date are errors now. Go through the 0.6.5 sections of [Upgrading to 0.6](https://docs.grafeo.dev/get-started/upgrading/0.6/) with the queries your clients send before you upgrade.
 
 ## Upgrading to 0.6.4
 
