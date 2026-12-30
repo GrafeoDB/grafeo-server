@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use gwp::types::Value as GwpValue;
 
+use grafeo_common::types::Time;
 use grafeo_service::tagged::{point_tag, tagged_value};
 
 /// Converts a grafeo-engine `Value` to a GWP `Value`.
@@ -37,41 +38,36 @@ pub fn grafeo_to_gwp(value: &grafeo_common::Value) -> GwpValue {
             month: d.month(),
             day: d.day(),
         }),
-        Value::Time(t) => {
-            let local = gwp::types::LocalTime {
-                hour: t.hour(),
-                minute: t.minute(),
-                second: t.second(),
-                nanosecond: t.nanosecond(),
-            };
-            match t.offset_seconds() {
-                Some(off) => GwpValue::ZonedTime(gwp::types::ZonedTime {
-                    time: local,
-                    offset_minutes: off / 60,
-                }),
-                None => GwpValue::LocalTime(local),
+        Value::Time(t) => match t.offset_seconds() {
+            Some(offset) => {
+                let t = with_whole_minutes(*t, offset);
+                GwpValue::ZonedTime(gwp::types::ZonedTime {
+                    time: local_time(t),
+                    offset_minutes: offset / 60,
+                })
             }
-        }
+            None => GwpValue::LocalTime(local_time(*t)),
+        },
         Value::Duration(d) => GwpValue::Duration(gwp::types::Duration {
             months: d.months(),
             nanoseconds: d.days() * 86_400_000_000_000 + d.nanos(),
         }),
         Value::ZonedDatetime(zdt) => {
+            // GWP has no seconds in an offset, so they go into the local time: the instant stays.
+            let offset_minutes = zdt.offset_seconds() / 60;
+            let zdt = grafeo_common::types::ZonedDatetime::from_timestamp_offset(
+                zdt.as_timestamp(),
+                offset_minutes * 60,
+            );
             let local_date = zdt.to_local_date();
-            let local_time = zdt.to_local_time();
             GwpValue::ZonedDateTime(gwp::types::ZonedDateTime {
                 date: gwp::types::Date {
                     year: local_date.year(),
                     month: local_date.month(),
                     day: local_date.day(),
                 },
-                time: gwp::types::LocalTime {
-                    hour: local_time.hour(),
-                    minute: local_time.minute(),
-                    second: local_time.second(),
-                    nanosecond: local_time.nanosecond(),
-                },
-                offset_minutes: zdt.offset_seconds() / 60,
+                time: local_time(zdt.to_local_time()),
+                offset_minutes,
             })
         }
         Value::List(items) => GwpValue::List(items.iter().map(grafeo_to_gwp).collect()),
@@ -152,6 +148,26 @@ pub fn grafeo_to_gwp(value: &grafeo_common::Value) -> GwpValue {
         // JSON, `{"$point": {"crs": ..., "longitude": ..., "latitude": ...}}`.
         Value::Point(point) => grafeo_to_gwp(&point_tag(point)),
         _ => GwpValue::Null,
+    }
+}
+
+/// The time at the same instant with the seconds of `offset` taken off: GWP has whole minutes in
+/// an offset.
+fn with_whole_minutes(time: Time, offset: i32) -> Time {
+    const DAY_SECONDS: i32 = 86_400;
+    const SECOND_NANOS: u64 = 1_000_000_000;
+    let shift = (-(offset % 60)).rem_euclid(DAY_SECONDS).unsigned_abs();
+    let nanos = time.as_nanos() + u64::from(shift) * SECOND_NANOS;
+    Time::from_nanos(nanos % (u64::from(DAY_SECONDS.unsigned_abs()) * SECOND_NANOS)).unwrap_or(time)
+}
+
+/// The clock of a time, without its offset.
+fn local_time(time: Time) -> gwp::types::LocalTime {
+    gwp::types::LocalTime {
+        hour: time.hour(),
+        minute: time.minute(),
+        second: time.second(),
+        nanosecond: time.nanosecond(),
     }
 }
 
@@ -524,6 +540,35 @@ mod tests {
         assert_eq!((dt.date.year, dt.date.month, dt.date.day), (2024, 6, 15));
         assert_eq!((dt.time.hour, dt.time.minute), (10, 30));
         assert_eq!(dt.offset_minutes, 330); // 5h30m = 330 minutes
+    }
+
+    /// GWP has whole minutes in an offset: the seconds go into the local time, so the instant
+    /// stays the same.
+    #[test]
+    fn an_offset_with_seconds_keeps_its_instant() {
+        let time = grafeo_common::types::Time::parse_display("12:34:56+02:05:59").unwrap();
+        let datetime =
+            grafeo_common::types::ZonedDatetime::parse_display("2024-06-15T00:00:30-02:05:59")
+                .unwrap();
+
+        let GwpValue::ZonedTime(time) = grafeo_to_gwp(&Value::Time(time)) else {
+            panic!("expected GwpValue::ZonedTime");
+        };
+        let GwpValue::ZonedDateTime(datetime) = grafeo_to_gwp(&Value::ZonedDatetime(datetime))
+        else {
+            panic!("expected GwpValue::ZonedDateTime");
+        };
+
+        let clock = |time: &gwp::types::LocalTime| (time.hour, time.minute, time.second);
+        assert_eq!(
+            (clock(&time.time), time.offset_minutes),
+            ((12, 33, 57), 125)
+        );
+        assert_eq!(datetime.date.day, 15);
+        assert_eq!(
+            (clock(&datetime.time), datetime.offset_minutes),
+            ((0, 1, 29), -125)
+        );
     }
 
     #[test]
