@@ -22,6 +22,7 @@ repos:
     rev: v1.29.4
     hooks:
       - id: typos
+        exclude: '^LICENSE-|^scripts/third_party_licenses/'
 
   # Local Rust hooks
   - repo: local

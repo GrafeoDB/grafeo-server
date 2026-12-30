@@ -6,6 +6,10 @@ All notable changes to grafeo-server, the Grafeo graph database server (HTTP, GW
 
 On grafeo 0.6.5, a correctness release: many queries that returned wrong rows, or changed the wrong data without an error, now give the right result or a clear error. A query that ran on 0.6.4 can therefore fail or return something else; see [Upgrading to 0.6](https://docs.grafeo.dev/get-started/upgrading/0.6/).
 
+### Added
+
+- **The Docker images carry their licences**: `/usr/share/doc/grafeo-server/` holds `LICENSE`, `NOTICE`, `LICENSE-UNICODE` and `LICENSE-THIRD-PARTY`, with the licence and notice texts of the Rust crates and the standard library the server is built from. Up to 0.6.4 the images had none of them.
+
 ### Changed
 
 - **grafeo 0.6.5**: names in subqueries and sort keys are checked, a null in a `MERGE` pattern is an error, and so is a `CAST` of text that gives no date, time or datetime. Over HTTP these answer 400 `bad_request`.
