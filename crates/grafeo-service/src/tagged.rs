@@ -79,7 +79,7 @@ pub fn tagged_value(map: &BTreeMap<PropertyKey, Value>) -> Option<Value> {
     if let Some(d) = text("$date").and_then(Date::parse) {
         return Some(Value::Date(d));
     }
-    if let Some(t) = text("$time").and_then(Time::parse) {
+    if let Some(t) = text("$time").and_then(Time::parse_display) {
         return Some(Value::Time(t));
     }
     if let Some(d) = text("$duration").and_then(Duration::parse) {
@@ -88,7 +88,7 @@ pub fn tagged_value(map: &BTreeMap<PropertyKey, Value>) -> Option<Value> {
     if let Some(Ok(d)) = text("$decimal").map(Decimal::parse) {
         return Some(Value::Decimal(d));
     }
-    if let Some(zdt) = text("$zoned_datetime").and_then(ZonedDatetime::parse) {
+    if let Some(zdt) = text("$zoned_datetime").and_then(ZonedDatetime::parse_display) {
         return Some(Value::ZonedDatetime(zdt));
     }
     if let Some(Value::Map(content)) = map.get(&PropertyKey::new(POINT_TAG))
@@ -174,6 +174,24 @@ mod tests {
         let mut with_name = (*tag).clone();
         with_name.insert(PropertyKey::new("name"), Value::from("Paris"));
         assert_eq!(tagged_value(&with_name), None);
+    }
+
+    /// A result writes an offset with its seconds, and the same text is a parameter.
+    #[test]
+    fn an_offset_with_seconds_reads_back() {
+        for (tag, text) in [
+            ("$time", "12:34:56+02:05:59"),
+            ("$zoned_datetime", "2024-06-15T12:34:56+02:05:59"),
+        ] {
+            let read = tagged_value(&map(&[(tag, Value::from(text))]));
+
+            let written = match read {
+                Some(Value::Time(time)) => time.to_string(),
+                Some(Value::ZonedDatetime(datetime)) => datetime.to_string(),
+                other => panic!("{tag} `{text}`: {other:?}"),
+            };
+            assert_eq!(written, text, "{tag}");
+        }
     }
 
     #[test]

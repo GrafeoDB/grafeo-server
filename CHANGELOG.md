@@ -9,6 +9,7 @@ On grafeo 0.6.5, a correctness release: many queries that returned wrong rows, o
 ### Changed
 
 - **grafeo 0.6.5**: names in subqueries and sort keys are checked, a null in a `MERGE` pattern is an error, and so is a `CAST` of text that gives no date, time or datetime. Over HTTP these answer 400 `bad_request`.
+- **An offset with seconds is written in full over HTTP**: `{"$time": "12:34:56+02:05:59"}`, where the seconds were left out, and a parameter in that form is the time. The same holds for `$zoned_datetime`.
 
 ### Fixed
 
