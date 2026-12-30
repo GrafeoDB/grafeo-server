@@ -21,7 +21,7 @@
 # =============================================================================
 
 # --- Stage: Build the web UI ---
-FROM node:22-slim AS ui-builder
+FROM node:22-trixie-slim AS ui-builder
 WORKDIR /ui
 COPY client/package.json client/package-lock.json* ./
 RUN if [ -f package-lock.json ]; then npm ci --ignore-scripts; else npm install --ignore-scripts; fi
@@ -29,7 +29,7 @@ COPY client/ .
 RUN npm run build
 
 # --- Stage: Shared Rust base ---
-FROM rust:1.100-slim AS rust-base
+FROM rust:1.100-slim-trixie AS rust-base
 RUN apt-get update && apt-get install -y pkg-config libssl-dev curl g++ cmake protobuf-compiler && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY Cargo.toml Cargo.lock build.rs ./
