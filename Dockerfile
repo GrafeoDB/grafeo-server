@@ -107,18 +107,22 @@ ENTRYPOINT ["grafeo-server"]
 # --- Final: gwp ---
 FROM runtime-gwp AS gwp
 COPY --from=build-gwp /build/target/release/grafeo-server /usr/local/bin/grafeo-server
+COPY LICENSE NOTICE LICENSE-THIRD-PARTY LICENSE-UNICODE /usr/share/doc/grafeo-server/
 
 # --- Final: bolt ---
 FROM runtime-bolt AS bolt
 COPY --from=build-bolt /build/target/release/grafeo-server /usr/local/bin/grafeo-server
+COPY LICENSE NOTICE LICENSE-THIRD-PARTY LICENSE-UNICODE /usr/share/doc/grafeo-server/
 
 # --- Final: standard ---
 FROM runtime-http AS standard
 COPY --from=build-standard /build/target/release/grafeo-server /usr/local/bin/grafeo-server
+COPY LICENSE NOTICE LICENSE-THIRD-PARTY LICENSE-UNICODE /usr/share/doc/grafeo-server/
 
 # --- Final: full ---
 FROM runtime-full AS full
 COPY --from=build-full /build/target/release/grafeo-server /usr/local/bin/grafeo-server
+COPY LICENSE NOTICE LICENSE-THIRD-PARTY LICENSE-UNICODE /usr/share/doc/grafeo-server/
 
 # Default target is standard
 FROM standard
