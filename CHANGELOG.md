@@ -15,6 +15,7 @@ On grafeo 0.6.5, a correctness release: many queries that returned wrong rows, o
 
 - **External access also holds for a stored procedure replaced while a statement runs**: without `--allow-external-access`, one that another session made to read or write files in the meantime is refused with `42501`, and the statement's writes are undone (grafeo 0.6.5).
 - **An offset with seconds keeps its instant over GWP**: GWP has whole minutes in an offset, so the seconds were dropped and `12:34:56+02:05:59` arrived 59 seconds off. They now go into the local time: `12:33:57+02:05`.
+- **A GWP datetime parameter past the last timestamp is refused**: a `LocalDateTime` past the year 294247 reached the query as another moment; the statement now fails because the parameter is missing.
 
 ## [0.6.4] - 2026-12-21
 
