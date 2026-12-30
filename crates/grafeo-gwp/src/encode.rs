@@ -268,17 +268,16 @@ fn gwp_to_grafeo(value: &GwpValue) -> Option<grafeo_common::Value> {
                 .ok()
                 .map(Value::Decimal)
         }
-        GwpValue::LocalDateTime(dt) => Some(Value::Timestamp(
-            grafeo_common::types::Timestamp::from_date_time(
-                grafeo_common::types::Date::from_ymd(dt.date.year, dt.date.month, dt.date.day)?,
-                grafeo_common::types::Time::from_hms_nano(
-                    dt.time.hour,
-                    dt.time.minute,
-                    dt.time.second,
-                    dt.time.nanosecond,
-                )?,
-            ),
-        )),
+        GwpValue::LocalDateTime(dt) => grafeo_common::types::Timestamp::checked_from_date_time(
+            grafeo_common::types::Date::from_ymd(dt.date.year, dt.date.month, dt.date.day)?,
+            grafeo_common::types::Time::from_hms_nano(
+                dt.time.hour,
+                dt.time.minute,
+                dt.time.second,
+                dt.time.nanosecond,
+            )?,
+        )
+        .map(Value::Timestamp),
         // Graph types and zoned datetimes not yet supported as engine parameters
         _ => None,
     }
@@ -569,6 +568,26 @@ mod tests {
             (clock(&datetime.time), datetime.offset_minutes),
             ((0, 1, 29), -125)
         );
+    }
+
+    /// A parameter past the last timestamp is left out, not read as another instant.
+    #[test]
+    fn a_datetime_past_the_last_timestamp_is_no_parameter() {
+        let parameter = GwpValue::LocalDateTime(gwp::types::LocalDateTime {
+            date: gwp::types::Date {
+                year: 300_000,
+                month: 1,
+                day: 1,
+            },
+            time: gwp::types::LocalTime {
+                hour: 0,
+                minute: 0,
+                second: 0,
+                nanosecond: 0,
+            },
+        });
+
+        assert_eq!(gwp_to_grafeo(&parameter), None);
     }
 
     #[test]
