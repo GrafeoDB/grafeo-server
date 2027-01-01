@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use gwp::error::GqlError;
 use gwp::types::Value as GwpValue;
 
 use grafeo_common::types::Time;
@@ -199,11 +200,22 @@ fn unscaled_value(bytes: &[u8]) -> Option<i128> {
     Some(i128::from_be_bytes(full))
 }
 
-/// Converts GWP parameters to grafeo-engine parameters.
-pub fn convert_params(params: &HashMap<String, GwpValue>) -> HashMap<String, grafeo_common::Value> {
+/// Converts GWP parameters to grafeo-engine parameters. A value grafeo cannot
+/// represent is an error naming the parameter, as over Bolt.
+pub fn convert_params(
+    params: &HashMap<String, GwpValue>,
+) -> Result<HashMap<String, grafeo_common::Value>, GqlError> {
     params
         .iter()
-        .filter_map(|(k, v)| gwp_to_grafeo(v).map(|gv| (k.clone(), gv)))
+        .map(|(name, value)| {
+            let converted = gwp_to_grafeo(value).ok_or_else(|| {
+                GqlError::status(
+                    gwp::status::DATA_EXCEPTION,
+                    format!("parameter ${name} holds a value that grafeo cannot represent"),
+                )
+            })?;
+            Ok((name.clone(), converted))
+        })
         .collect()
 }
 
@@ -214,7 +226,8 @@ pub fn gwp_to_grafeo_common(value: &GwpValue) -> grafeo_common::Value {
 }
 
 /// Converts a GWP `Value` to a grafeo-engine `Value`.
-/// Returns None for types that grafeo-engine doesn't support as parameters.
+/// Returns None for types that grafeo-engine doesn't support as parameters,
+/// and for a list or record that holds one.
 fn gwp_to_grafeo(value: &GwpValue) -> Option<grafeo_common::Value> {
     use grafeo_common::Value;
     match value {
@@ -226,17 +239,20 @@ fn gwp_to_grafeo(value: &GwpValue) -> Option<grafeo_common::Value> {
         GwpValue::String(s) => Some(Value::String(s.as_str().into())),
         GwpValue::Bytes(b) => Some(Value::Bytes(b.clone().into())),
         GwpValue::List(items) => {
-            let converted: Vec<_> = items.iter().filter_map(gwp_to_grafeo).collect();
+            let converted = items
+                .iter()
+                .map(gwp_to_grafeo)
+                .collect::<Option<Vec<_>>>()?;
             Some(Value::List(converted.into()))
         }
         GwpValue::Record(rec) => {
-            let map: std::collections::BTreeMap<_, _> = rec
+            let map = rec
                 .fields
                 .iter()
-                .filter_map(|f| {
+                .map(|f| {
                     gwp_to_grafeo(&f.value).map(|gv| (grafeo_common::PropertyKey::new(&f.name), gv))
                 })
-                .collect();
+                .collect::<Option<std::collections::BTreeMap<_, _>>>()?;
             // A tagged record (`$point`, see `tagged_value`) is the value it stands for.
             Some(tagged_value(&map).unwrap_or_else(|| Value::Map(std::sync::Arc::new(map))))
         }
@@ -394,7 +410,7 @@ mod tests {
             ("num".to_string(), GwpValue::Integer(42)),
             ("flag".to_string(), GwpValue::Boolean(true)),
         ]);
-        let converted = convert_params(&params);
+        let converted = convert_params(&params).unwrap();
         assert_eq!(converted.len(), 3);
         assert!(matches!(
             converted.get("str"),
@@ -413,7 +429,7 @@ mod tests {
                 nanoseconds: 86_400_000_000_000,
             }),
         )]);
-        let converted = convert_params(&params);
+        let converted = convert_params(&params).unwrap();
         assert_eq!(converted.len(), 1);
         assert!(matches!(converted.get("dur"), Some(Value::Duration(_))));
     }
@@ -570,7 +586,7 @@ mod tests {
         );
     }
 
-    /// A parameter past the last timestamp is left out, not read as another instant.
+    /// A datetime past the last timestamp has no value in grafeo, and is not read as another instant.
     #[test]
     fn a_datetime_past_the_last_timestamp_is_no_parameter() {
         let parameter = GwpValue::LocalDateTime(gwp::types::LocalDateTime {
