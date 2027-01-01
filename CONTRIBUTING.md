@@ -152,7 +152,7 @@ Remember to:
 - Keep PRs focused on a single concern
 - Include tests for new functionality
 - Update `CHANGELOG.md` under the open release (`## [x.y.z] - Unreleased`) with your changes
-- After a change of `Cargo.lock`, `python scripts/third_party_licenses.py write` brings `LICENSE-THIRD-PARTY` up to date; CI checks it and names the crates that differ
+- After a change of `Cargo.lock`, `python3 scripts/third_party_licenses.py write` brings `LICENSE-THIRD-PARTY` up to date; CI checks it and names the crates that differ
 - Ensure all CI checks pass (formatting, clippy, tests, audit)
 - Link related issues in the PR description
 
