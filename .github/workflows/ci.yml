@@ -54,6 +54,10 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+      # LICENSE-THIRD-PARTY, which the images carry, must match Cargo.lock
+      - name: Check the third-party licences
+        run: python3 scripts/third_party_licenses.py check
+
   msrv:
     name: MSRV (1.100.0)
     runs-on: ubuntu-latest

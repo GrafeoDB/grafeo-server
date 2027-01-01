@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 
+use gwp::error::GqlError;
 use gwp::types::Value as GwpValue;
 
+use grafeo_common::types::Time;
 use grafeo_service::tagged::{point_tag, tagged_value};
 
 /// Converts a grafeo-engine `Value` to a GWP `Value`.
@@ -37,41 +39,36 @@ pub fn grafeo_to_gwp(value: &grafeo_common::Value) -> GwpValue {
             month: d.month(),
             day: d.day(),
         }),
-        Value::Time(t) => {
-            let local = gwp::types::LocalTime {
-                hour: t.hour(),
-                minute: t.minute(),
-                second: t.second(),
-                nanosecond: t.nanosecond(),
-            };
-            match t.offset_seconds() {
-                Some(off) => GwpValue::ZonedTime(gwp::types::ZonedTime {
-                    time: local,
-                    offset_minutes: off / 60,
-                }),
-                None => GwpValue::LocalTime(local),
+        Value::Time(t) => match t.offset_seconds() {
+            Some(offset) => {
+                let t = with_whole_minutes(*t, offset);
+                GwpValue::ZonedTime(gwp::types::ZonedTime {
+                    time: local_time(t),
+                    offset_minutes: offset / 60,
+                })
             }
-        }
+            None => GwpValue::LocalTime(local_time(*t)),
+        },
         Value::Duration(d) => GwpValue::Duration(gwp::types::Duration {
             months: d.months(),
             nanoseconds: d.days() * 86_400_000_000_000 + d.nanos(),
         }),
         Value::ZonedDatetime(zdt) => {
+            // GWP has no seconds in an offset, so they go into the local time: the instant stays.
+            let offset_minutes = zdt.offset_seconds() / 60;
+            let zdt = grafeo_common::types::ZonedDatetime::from_timestamp_offset(
+                zdt.as_timestamp(),
+                offset_minutes * 60,
+            );
             let local_date = zdt.to_local_date();
-            let local_time = zdt.to_local_time();
             GwpValue::ZonedDateTime(gwp::types::ZonedDateTime {
                 date: gwp::types::Date {
                     year: local_date.year(),
                     month: local_date.month(),
                     day: local_date.day(),
                 },
-                time: gwp::types::LocalTime {
-                    hour: local_time.hour(),
-                    minute: local_time.minute(),
-                    second: local_time.second(),
-                    nanosecond: local_time.nanosecond(),
-                },
-                offset_minutes: zdt.offset_seconds() / 60,
+                time: local_time(zdt.to_local_time()),
+                offset_minutes,
             })
         }
         Value::List(items) => GwpValue::List(items.iter().map(grafeo_to_gwp).collect()),
@@ -155,6 +152,26 @@ pub fn grafeo_to_gwp(value: &grafeo_common::Value) -> GwpValue {
     }
 }
 
+/// The time at the same instant with the seconds of `offset` taken off: GWP has whole minutes in
+/// an offset.
+fn with_whole_minutes(time: Time, offset: i32) -> Time {
+    const DAY_SECONDS: i32 = 86_400;
+    const SECOND_NANOS: u64 = 1_000_000_000;
+    let shift = (-(offset % 60)).rem_euclid(DAY_SECONDS).unsigned_abs();
+    let nanos = time.as_nanos() + u64::from(shift) * SECOND_NANOS;
+    Time::from_nanos(nanos % (u64::from(DAY_SECONDS.unsigned_abs()) * SECOND_NANOS)).unwrap_or(time)
+}
+
+/// The clock of a time, without its offset.
+fn local_time(time: Time) -> gwp::types::LocalTime {
+    gwp::types::LocalTime {
+        hour: time.hour(),
+        minute: time.minute(),
+        second: time.second(),
+        nanosecond: time.nanosecond(),
+    }
+}
+
 /// The shortest big-endian two's complement bytes of `value` (GWP's decimal
 /// encoding).
 fn unscaled_bytes(value: i128) -> Vec<u8> {
@@ -183,11 +200,22 @@ fn unscaled_value(bytes: &[u8]) -> Option<i128> {
     Some(i128::from_be_bytes(full))
 }
 
-/// Converts GWP parameters to grafeo-engine parameters.
-pub fn convert_params(params: &HashMap<String, GwpValue>) -> HashMap<String, grafeo_common::Value> {
+/// Converts GWP parameters to grafeo-engine parameters. A value grafeo cannot
+/// represent is an error naming the parameter, as over Bolt.
+pub fn convert_params(
+    params: &HashMap<String, GwpValue>,
+) -> Result<HashMap<String, grafeo_common::Value>, GqlError> {
     params
         .iter()
-        .filter_map(|(k, v)| gwp_to_grafeo(v).map(|gv| (k.clone(), gv)))
+        .map(|(name, value)| {
+            let converted = gwp_to_grafeo(value).ok_or_else(|| {
+                GqlError::status(
+                    gwp::status::DATA_EXCEPTION,
+                    format!("parameter ${name} holds a value that grafeo cannot represent"),
+                )
+            })?;
+            Ok((name.clone(), converted))
+        })
         .collect()
 }
 
@@ -198,7 +226,8 @@ pub fn gwp_to_grafeo_common(value: &GwpValue) -> grafeo_common::Value {
 }
 
 /// Converts a GWP `Value` to a grafeo-engine `Value`.
-/// Returns None for types that grafeo-engine doesn't support as parameters.
+/// Returns None for types that grafeo-engine doesn't support as parameters,
+/// and for a list or record that holds one.
 fn gwp_to_grafeo(value: &GwpValue) -> Option<grafeo_common::Value> {
     use grafeo_common::Value;
     match value {
@@ -210,17 +239,20 @@ fn gwp_to_grafeo(value: &GwpValue) -> Option<grafeo_common::Value> {
         GwpValue::String(s) => Some(Value::String(s.as_str().into())),
         GwpValue::Bytes(b) => Some(Value::Bytes(b.clone().into())),
         GwpValue::List(items) => {
-            let converted: Vec<_> = items.iter().filter_map(gwp_to_grafeo).collect();
+            let converted = items
+                .iter()
+                .map(gwp_to_grafeo)
+                .collect::<Option<Vec<_>>>()?;
             Some(Value::List(converted.into()))
         }
         GwpValue::Record(rec) => {
-            let map: std::collections::BTreeMap<_, _> = rec
+            let map = rec
                 .fields
                 .iter()
-                .filter_map(|f| {
+                .map(|f| {
                     gwp_to_grafeo(&f.value).map(|gv| (grafeo_common::PropertyKey::new(&f.name), gv))
                 })
-                .collect();
+                .collect::<Option<std::collections::BTreeMap<_, _>>>()?;
             // A tagged record (`$point`, see `tagged_value`) is the value it stands for.
             Some(tagged_value(&map).unwrap_or_else(|| Value::Map(std::sync::Arc::new(map))))
         }
@@ -252,17 +284,16 @@ fn gwp_to_grafeo(value: &GwpValue) -> Option<grafeo_common::Value> {
                 .ok()
                 .map(Value::Decimal)
         }
-        GwpValue::LocalDateTime(dt) => Some(Value::Timestamp(
-            grafeo_common::types::Timestamp::from_date_time(
-                grafeo_common::types::Date::from_ymd(dt.date.year, dt.date.month, dt.date.day)?,
-                grafeo_common::types::Time::from_hms_nano(
-                    dt.time.hour,
-                    dt.time.minute,
-                    dt.time.second,
-                    dt.time.nanosecond,
-                )?,
-            ),
-        )),
+        GwpValue::LocalDateTime(dt) => grafeo_common::types::Timestamp::checked_from_date_time(
+            grafeo_common::types::Date::from_ymd(dt.date.year, dt.date.month, dt.date.day)?,
+            grafeo_common::types::Time::from_hms_nano(
+                dt.time.hour,
+                dt.time.minute,
+                dt.time.second,
+                dt.time.nanosecond,
+            )?,
+        )
+        .map(Value::Timestamp),
         // Graph types and zoned datetimes not yet supported as engine parameters
         _ => None,
     }
@@ -379,7 +410,7 @@ mod tests {
             ("num".to_string(), GwpValue::Integer(42)),
             ("flag".to_string(), GwpValue::Boolean(true)),
         ]);
-        let converted = convert_params(&params);
+        let converted = convert_params(&params).unwrap();
         assert_eq!(converted.len(), 3);
         assert!(matches!(
             converted.get("str"),
@@ -398,7 +429,7 @@ mod tests {
                 nanoseconds: 86_400_000_000_000,
             }),
         )]);
-        let converted = convert_params(&params);
+        let converted = convert_params(&params).unwrap();
         assert_eq!(converted.len(), 1);
         assert!(matches!(converted.get("dur"), Some(Value::Duration(_))));
     }
@@ -524,6 +555,55 @@ mod tests {
         assert_eq!((dt.date.year, dt.date.month, dt.date.day), (2024, 6, 15));
         assert_eq!((dt.time.hour, dt.time.minute), (10, 30));
         assert_eq!(dt.offset_minutes, 330); // 5h30m = 330 minutes
+    }
+
+    /// GWP has whole minutes in an offset: the seconds go into the local time, so the instant
+    /// stays the same.
+    #[test]
+    fn an_offset_with_seconds_keeps_its_instant() {
+        let time = grafeo_common::types::Time::parse_display("12:34:56+02:05:59").unwrap();
+        let datetime =
+            grafeo_common::types::ZonedDatetime::parse_display("2024-06-15T00:00:30-02:05:59")
+                .unwrap();
+
+        let GwpValue::ZonedTime(time) = grafeo_to_gwp(&Value::Time(time)) else {
+            panic!("expected GwpValue::ZonedTime");
+        };
+        let GwpValue::ZonedDateTime(datetime) = grafeo_to_gwp(&Value::ZonedDatetime(datetime))
+        else {
+            panic!("expected GwpValue::ZonedDateTime");
+        };
+
+        let clock = |time: &gwp::types::LocalTime| (time.hour, time.minute, time.second);
+        assert_eq!(
+            (clock(&time.time), time.offset_minutes),
+            ((12, 33, 57), 125)
+        );
+        assert_eq!(datetime.date.day, 15);
+        assert_eq!(
+            (clock(&datetime.time), datetime.offset_minutes),
+            ((0, 1, 29), -125)
+        );
+    }
+
+    /// A datetime past the last timestamp has no value in grafeo, and is not read as another instant.
+    #[test]
+    fn a_datetime_past_the_last_timestamp_is_no_parameter() {
+        let parameter = GwpValue::LocalDateTime(gwp::types::LocalDateTime {
+            date: gwp::types::Date {
+                year: 300_000,
+                month: 1,
+                day: 1,
+            },
+            time: gwp::types::LocalTime {
+                hour: 0,
+                minute: 0,
+                second: 0,
+                nanosecond: 0,
+            },
+        });
+
+        assert_eq!(gwp_to_grafeo(&parameter), None);
     }
 
     #[test]

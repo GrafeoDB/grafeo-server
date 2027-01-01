@@ -2,6 +2,25 @@
 
 All notable changes to grafeo-server, the Grafeo graph database server (HTTP, GWP and Bolt).
 
+## [0.6.5] - Unreleased
+
+On grafeo 0.6.5, a correctness release: many queries that returned wrong rows, or changed the wrong data without an error, now give the right result or a clear error. A query that ran on 0.6.4 can therefore fail or return something else; see [Upgrading to 0.6](https://docs.grafeo.dev/get-started/upgrading/0.6/).
+
+### Added
+
+- **The Docker images carry their licences**: `/usr/share/doc/grafeo-server/` holds `LICENSE`, `NOTICE`, `LICENSE-UNICODE` and `LICENSE-THIRD-PARTY`, with the licence and notice texts of the Rust crates and the standard library the server is built from. Up to 0.6.4 the images had none of them.
+
+### Changed
+
+- **grafeo 0.6.5**: names in subqueries and sort keys are checked, a null in a `MERGE` pattern is an error, and so is a `CAST` of text that gives no date, time or datetime. Over HTTP these answer 400 `bad_request`.
+- **An offset with seconds is written in full over HTTP**: `{"$time": "12:34:56+02:05:59"}`, where the seconds were left out, and a parameter in that form is the time. The same holds for `$zoned_datetime`.
+
+### Fixed
+
+- **External access also holds for a stored procedure replaced while a statement runs**: without `--allow-external-access`, one that another session made to read or write files in the meantime is refused with `42501`, and the statement's writes are undone (grafeo 0.6.5).
+- **An offset with seconds keeps its instant over GWP**: GWP has whole minutes in an offset, so the seconds were dropped and `12:34:56+02:05:59` arrived 59 seconds off. They now go into the local time: `12:33:57+02:05`.
+- **A GWP parameter that grafeo cannot represent is refused**: a `LocalDateTime` past the year 294247 reached the query as another moment, and a zoned datetime, a node, an edge or a path inside a list or a record was left out without an error. The statement now fails with `22000` and names the parameter.
+
 ## [0.6.4] - 2026-12-21
 
 Points and Studio release: on grafeo 0.6.4, points travel over HTTP, GWP and Bolt, a TIMESTAMP reads as a date and time on every protocol, and HTTP query responses list the statement's warnings; the Studio moves to @grafeo-db/ui 0.6.1, with the graph in 2D, 2.5D and 3D, located nodes on a map, a selection that expands and prunes what the graph shows, and typed query parameters. HTTP query parameters are now plain JSON with grafeo's tags, so a client that sent the engine's serde form (`{"Int64": 30}`) sends `30`; HTTP results write every value as grafeo's bindings do, so a client that read the TIMESTAMP text, `$datetime`, byte arrays, `{nodes, edges}` paths, the counters' `$value` or a SPARQL term as a plain value reads the tags listed under Changed. Over Bolt a statement without the `language` extra now runs as Cypher, a query timeout answers 504 where it answered 408, a database that 0.6.4 has written opens in 0.6.4 or later only (its 0.6.3 file stays beside it as `data.grafeo.pre-0.6.4`), queries that grafeo 0.6.4 refuses or answers differently are listed in its changelog, and a Studio behind a proxy that rewrites `Host` needs its public name in `--trusted-hosts` (see Security).

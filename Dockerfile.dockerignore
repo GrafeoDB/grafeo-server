@@ -11,6 +11,12 @@
 # Web UI
 !client/
 
+# Licence texts, copied into every image
+!LICENSE
+!NOTICE
+!LICENSE-THIRD-PARTY
+!LICENSE-UNICODE
+
 # Exclude build artifacts within whitelisted paths
 client/node_modules/
 client/.vite/
