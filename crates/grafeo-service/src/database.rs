@@ -378,6 +378,9 @@ pub struct DatabaseEntry {
     inner: ArcSwap<GrafeoDB>,
     state: AtomicU8,
     pub metadata: DatabaseMetadata,
+    /// Whose turn it is to write a document into the graph store. Two writes that find a graph
+    /// empty don't conflict, so at once they would leave both documents in it.
+    pub(crate) graph_writes: parking_lot::Mutex<()>,
 }
 
 impl std::fmt::Debug for DatabaseEntry {
@@ -386,7 +389,7 @@ impl std::fmt::Debug for DatabaseEntry {
             .field("inner", &"ArcSwap<GrafeoDB>")
             .field("state", &self.state.load(Ordering::Relaxed))
             .field("metadata", &self.metadata.database_type)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -397,6 +400,7 @@ impl DatabaseEntry {
             inner: ArcSwap::from(db),
             state: AtomicU8::new(STATE_AVAILABLE),
             metadata,
+            graph_writes: parking_lot::Mutex::new(()),
         }
     }
 

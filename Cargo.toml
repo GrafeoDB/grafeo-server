@@ -21,6 +21,7 @@ repository = "https://github.com/GrafeoDB/grafeo-server"
 # Engine
 grafeo-engine = { version = "=0.6.5", default-features = false }
 grafeo-common = { version = "=0.6.5" }
+grafeo-core = { version = "=0.6.5", default-features = false }
 
 # Internal crates
 grafeo-service = { path = "crates/grafeo-service" }

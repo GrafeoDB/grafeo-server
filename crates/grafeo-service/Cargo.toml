@@ -9,6 +9,8 @@ description = "Core business logic for the Grafeo graph database server"
 [dependencies]
 grafeo-engine = { workspace = true }
 grafeo-common = { workspace = true }
+# The RDF parsers and the triples a session takes (sparql)
+grafeo-core = { workspace = true, optional = true }
 tokio = { workspace = true }
 dashmap = { workspace = true }
 parking_lot = { workspace = true }
@@ -47,7 +49,7 @@ lpg = ["grafeo-engine/lpg"]
 # Query languages (forwarded to grafeo-engine)
 gql = ["grafeo-engine/gql"]
 cypher = ["grafeo-engine/cypher"]
-sparql = ["grafeo-engine/sparql", "grafeo-engine/regex", "triple-store"]
+sparql = ["grafeo-engine/sparql", "grafeo-engine/regex", "triple-store", "dep:grafeo-core", "grafeo-core/triple-store"]
 gremlin = ["grafeo-engine/gremlin"]
 graphql = ["grafeo-engine/graphql"]
 sql-pgq = ["grafeo-engine/sql-pgq"]
