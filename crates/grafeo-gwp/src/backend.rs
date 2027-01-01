@@ -537,7 +537,7 @@ impl GqlBackend for GrafeoBackend {
         let statement = statement.to_owned();
         let audit_stmt = statement.clone();
         let audit_session = session_arc.clone();
-        let params = convert_params(parameters);
+        let params = convert_params(parameters)?;
 
         let timeout = self.state.effective_timeout(None);
         let deadline = timeout.map(|t| std::time::Instant::now() + t);

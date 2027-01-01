@@ -11159,6 +11159,66 @@ async fn gwp_points_and_timestamps_round_trip() {
     session.close().await.unwrap();
 }
 
+/// A parameter grafeo cannot represent is an error that names it, also inside a list or a record,
+/// where the value used to be left out without an error.
+#[cfg(feature = "gwp")]
+#[tokio::test]
+async fn gwp_refuses_a_parameter_grafeo_cannot_represent() {
+    use gwp::types::{Date, Field, LocalDateTime, LocalTime, Record, Value};
+    let (_http, gwp_endpoint) = spawn_server_with_gwp().await;
+    let conn = gwp::client::GqlConnection::connect(&gwp_endpoint)
+        .await
+        .unwrap();
+    let mut session = conn.create_session().await.unwrap();
+    let new_year = |year| {
+        Value::LocalDateTime(LocalDateTime {
+            date: Date {
+                year,
+                month: 1,
+                day: 1,
+            },
+            time: LocalTime {
+                hour: 0,
+                minute: 0,
+                second: 0,
+                nanosecond: 0,
+            },
+        })
+    };
+    let past_the_last = new_year(300_000);
+    let in_a_record = Value::Record(Record {
+        fields: vec![Field {
+            name: "at".to_string(),
+            value: past_the_last.clone(),
+        }],
+    });
+
+    for value in [
+        past_the_last.clone(),
+        Value::List(vec![new_year(2024), past_the_last]),
+        in_a_record,
+    ] {
+        let params = std::collections::HashMap::from([
+            ("good".to_string(), Value::Integer(1)),
+            ("bad".to_string(), value),
+        ]);
+        let mut cursor = session
+            .execute("RETURN $good AS good, $bad AS bad", params)
+            .await
+            .unwrap();
+        let status = cursor.summary().await.unwrap().cloned().unwrap().status;
+        let status = status.unwrap();
+        assert_eq!(
+            (status.code.as_str(), status.message.as_str()),
+            (
+                gwp::status::DATA_EXCEPTION,
+                "parameter $bad holds a value that grafeo cannot represent"
+            )
+        );
+    }
+    session.close().await.unwrap();
+}
+
 #[cfg(feature = "bolt")]
 #[tokio::test]
 async fn bolt_points_and_timestamps_round_trip() {
