@@ -3,9 +3,9 @@
 //! Implements [Graph Store Protocol](https://www.w3.org/TR/sparql11-http-rdf-update/)
 //! for RESTful CRUD on RDF named graphs.
 //!
-//! All operations are mapped to their SPARQL equivalents and dispatched
-//! through the standard query service, so no direct grafeo-core dependency
-//! is needed.
+//! Reads, drops and creates run as their SPARQL equivalents. The document of
+//! a `PUT` or `POST` is read by the library's RDF parser, and its triples are
+//! written in the same transaction as the drop or the create.
 //!
 //! Endpoints: `GET/PUT/POST/DELETE/HEAD /db/{name}/graph-store`
 //!
@@ -18,7 +18,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
-use grafeo_service::query::QueryService;
+use grafeo_service::query::{QueryService, is_legal_iri};
 
 use crate::error::ApiError;
 use crate::middleware::auth_context::AuthContext;
@@ -49,13 +49,9 @@ fn resolve_target(params: &GraphStoreParams) -> Result<GraphTarget, ApiError> {
         if iri.is_empty() {
             return Err(ApiError::bad_request("?graph= parameter must not be empty"));
         }
-        // The IRI goes into the statement between angle brackets, so it may
-        // hold only what SPARQL's IRIREF allows: no spaces, controls or
-        // <>"{}|^`\, which could end the IRI and add statement text.
-        if iri
-            .chars()
-            .any(|c| c <= ' ' || matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\'))
-        {
+        // The IRI goes into the statement between angle brackets, where
+        // another character could end it and add statement text.
+        if !is_legal_iri(iri) {
             return Err(ApiError::bad_request(
                 r#"?graph= must be an IRI without spaces or any of <>"{}|^`\"#,
             ));
@@ -215,9 +211,8 @@ pub async fn graph_store_head(
 // PUT /db/{name}/graph-store
 // ---------------------------------------------------------------------------
 
-/// Replace graph content.
-///
-/// Equivalent to: `DROP SILENT GRAPH <iri>; INSERT DATA { ... }`
+/// Replace graph content with the document, in one transaction: a document
+/// with an error leaves the graph as it was.
 pub async fn graph_store_put(
     State(state): State<AppState>,
     Path(db_name): Path<String>,
@@ -228,50 +223,11 @@ pub async fn graph_store_put(
 ) -> Result<Response, ApiError> {
     auth.check_db_access(&db_name)?;
     let target = resolve_target(&params)?;
-    let parsed = parse_body_to_ntriples(&headers, &body)?;
-
-    // Drop existing content.
-    let drop_sparql = match target {
+    let drop = match &target {
         GraphTarget::Default => "DROP SILENT DEFAULT".to_string(),
-        GraphTarget::Named(ref iri) => format!("DROP SILENT GRAPH <{iri}>"),
+        GraphTarget::Named(iri) => format!("DROP SILENT GRAPH <{iri}>"),
     };
-
-    let timeout = state.effective_timeout(None);
-    let policy = state.service().remote_policy();
-    let identity = auth.identity();
-
-    QueryService::execute_with_audit(
-        state.databases(),
-        state.metrics(),
-        &db_name,
-        &drop_sparql,
-        Some("sparql"),
-        None,
-        timeout,
-        policy,
-        Some(identity.clone()),
-        state.audit_ref("http", auth.actor()),
-    )
-    .await?;
-
-    // Insert new content.
-    if !parsed.lines.is_empty() {
-        let insert_sparql = build_insert_data(&target, &parsed);
-        QueryService::execute_with_audit(
-            state.databases(),
-            state.metrics(),
-            &db_name,
-            &insert_sparql,
-            Some("sparql"),
-            None,
-            timeout,
-            policy,
-            Some(identity),
-            state.audit_ref("http", auth.actor()),
-        )
-        .await?;
-    }
-
+    write_document(&state, &db_name, &auth, Some(drop), target, &headers, &body).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -292,79 +248,65 @@ pub async fn graph_store_post(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     auth.check_db_access(&db_name)?;
-    let parsed = parse_body_to_ntriples(&headers, &body)?;
-    let policy = state.service().remote_policy();
-    let identity = auth.identity();
 
     // No target params: create a new named graph.
     if params.default.is_none() && params.graph.is_none() {
-        let graph_iri = format!("urn:grafeo:graph:{}", uuid::Uuid::new_v4());
-        let create_sparql = format!("CREATE GRAPH <{graph_iri}>");
-        let timeout = state.effective_timeout(None);
-
-        QueryService::execute_with_audit(
-            state.databases(),
-            state.metrics(),
+        let iri = format!("urn:grafeo:graph:{}", uuid::Uuid::new_v4());
+        let create = format!("CREATE GRAPH <{iri}>");
+        let target = GraphTarget::Named(iri.clone());
+        write_document(
+            &state,
             &db_name,
-            &create_sparql,
-            Some("sparql"),
-            None,
-            timeout,
-            policy,
-            Some(identity.clone()),
-            state.audit_ref("http", auth.actor()),
+            &auth,
+            Some(create),
+            target,
+            &headers,
+            &body,
         )
         .await?;
-
-        if !parsed.lines.is_empty() {
-            let target = GraphTarget::Named(graph_iri.clone());
-            let insert_sparql = build_insert_data(&target, &parsed);
-            QueryService::execute_with_audit(
-                state.databases(),
-                state.metrics(),
-                &db_name,
-                &insert_sparql,
-                Some("sparql"),
-                None,
-                timeout,
-                policy,
-                Some(identity),
-                state.audit_ref("http", auth.actor()),
-            )
-            .await?;
-        }
-
         return Ok(Response::builder()
             .status(StatusCode::CREATED)
-            .header(
-                "location",
-                format!("/api/db/{db_name}/graph-store?graph={graph_iri}"),
-            )
+            .header("location", format!("/db/{db_name}/graph-store?graph={iri}"))
             .body(axum::body::Body::empty())
             .expect("valid response"));
     }
 
     let target = resolve_target(&params)?;
-
-    if !parsed.lines.is_empty() {
-        let insert_sparql = build_insert_data(&target, &parsed);
-        let timeout = state.effective_timeout(None);
-        QueryService::execute_with_audit(
-            state.databases(),
-            state.metrics(),
-            &db_name,
-            &insert_sparql,
-            Some("sparql"),
-            None,
-            timeout,
-            policy,
-            Some(identity),
-            state.audit_ref("http", auth.actor()),
-        )
-        .await?;
-    }
-
+    write_document(&state, &db_name, &auth, None, target, &headers, &body).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Runs `first` (a SPARQL update) and writes the request's document into
+/// `target`, as one transaction.
+async fn write_document(
+    state: &AppState,
+    db_name: &str,
+    auth: &AuthContext,
+    first: Option<String>,
+    target: GraphTarget,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<(), ApiError> {
+    check_content_type(headers, body)?;
+    let text = std::str::from_utf8(body)
+        .map_err(|_| ApiError::bad_request("request body is not valid UTF-8"))?;
+    let graph = match target {
+        GraphTarget::Default => None,
+        GraphTarget::Named(iri) => Some(iri),
+    };
+    QueryService::write_graph(
+        state.databases(),
+        state.metrics(),
+        db_name,
+        first,
+        graph,
+        text.to_string(),
+        state.effective_timeout(None),
+        state.service().remote_policy(),
+        Some(auth.identity()),
+    )
+    .await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -421,123 +363,20 @@ pub async fn graph_store_delete(
 // Body parsing
 // ---------------------------------------------------------------------------
 
-/// Parsed RDF request body with prologue declarations separated from data.
-struct ParsedBody {
-    /// SPARQL PREFIX/BASE declarations extracted from Turtle `@prefix`/`@base`.
-    prologue: Vec<String>,
-    /// Data lines for inside the INSERT DATA block.
-    lines: Vec<String>,
-}
-
-/// Validates that a Turtle `@prefix`/`@base` directive body contains only
-/// the expected content (prefix name + IRI) and nothing that could inject
-/// additional SPARQL statements when embedded in the query prologue.
-fn validate_turtle_directive(rest: &str, kind: &str) -> Result<(), ApiError> {
-    // The directive body must not contain characters that could break out
-    // of the prologue: newlines or braces. Semicolons are allowed because
-    // they can appear inside valid IRIs (e.g. path parameters).
-    if rest.contains('\n') || rest.contains('\r') || rest.contains('{') || rest.contains('}') {
-        return Err(ApiError::bad_request(format!(
-            "invalid @{kind} directive: contains disallowed characters"
-        )));
-    }
-    // Must contain a valid IRI (enclosed in angle brackets).
-    if !rest.contains('<') || !rest.contains('>') {
-        return Err(ApiError::bad_request(format!(
-            "invalid @{kind} directive: missing IRI"
-        )));
-    }
-    Ok(())
-}
-
-/// Parses the request body into data lines and optional prologue declarations.
-///
-/// Accepts `application/n-triples` and `text/turtle`.
-/// For Turtle input, `@prefix`/`@base` directives are extracted, converted to
-/// SPARQL `PREFIX`/`BASE` declarations, and returned in `ParsedBody::prologue`
-/// so callers can place them in the query prologue (outside INSERT DATA blocks).
-fn parse_body_to_ntriples(headers: &HeaderMap, body: &Bytes) -> Result<ParsedBody, ApiError> {
-    if body.is_empty() {
-        return Ok(ParsedBody {
-            prologue: Vec::new(),
-            lines: Vec::new(),
-        });
-    }
-
+/// Refuses a document whose `Content-Type` is neither N-Triples nor Turtle. One
+/// without a type is read as N-Triples.
+fn check_content_type(headers: &HeaderMap, body: &Bytes) -> Result<(), ApiError> {
     let content_type = headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or(CT_NTRIPLES);
-
-    let base_ct = content_type
-        .split(';')
-        .next()
-        .unwrap_or(content_type)
-        .trim();
-
-    let text = std::str::from_utf8(body)
-        .map_err(|_| ApiError::bad_request("request body is not valid UTF-8"))?;
-
-    match base_ct {
-        CT_NTRIPLES => {
-            // N-Triples: each non-empty, non-comment line is a triple.
-            let lines = text
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .map(String::from)
-                .collect();
-            Ok(ParsedBody {
-                prologue: Vec::new(),
-                lines,
-            })
-        }
-        CT_TURTLE => {
-            // Extract @prefix/@base directives and convert to SPARQL syntax.
-            // Per SPARQL 1.1 Update, PREFIX/BASE must appear in the query
-            // prologue, not inside INSERT DATA blocks.
-            let mut prologue = Vec::new();
-            let mut lines = Vec::new();
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("@prefix") {
-                    // @prefix foo: <uri> . → PREFIX foo: <uri>
-                    let rest = rest.trim_end().trim_end_matches('.').trim_end();
-                    validate_turtle_directive(rest, "prefix")?;
-                    prologue.push(format!("PREFIX{rest}"));
-                } else if let Some(rest) = trimmed.strip_prefix("@base") {
-                    // @base <uri> . → BASE <uri>
-                    let rest = rest.trim_end().trim_end_matches('.').trim_end();
-                    validate_turtle_directive(rest, "base")?;
-                    prologue.push(format!("BASE{rest}"));
-                } else {
-                    lines.push(line.to_string());
-                }
-            }
-            Ok(ParsedBody { prologue, lines })
-        }
-        _ => Err(ApiError::bad_request(format!(
-            "unsupported Content-Type: {base_ct}. \
+    match content_type.split(';').next().unwrap_or_default().trim() {
+        _ if body.is_empty() => Ok(()),
+        CT_NTRIPLES | CT_TURTLE => Ok(()),
+        other => Err(ApiError::bad_request(format!(
+            "unsupported Content-Type: {other}. \
              Expected application/n-triples or text/turtle"
         ))),
-    }
-}
-
-/// Builds an `INSERT DATA { ... }` SPARQL statement from parsed body.
-///
-/// Any prologue declarations (PREFIX/BASE) are prepended before the INSERT DATA.
-fn build_insert_data(target: &GraphTarget, parsed: &ParsedBody) -> String {
-    let triples_block = parsed.lines.join("\n");
-    let prologue = if parsed.prologue.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", parsed.prologue.join("\n"))
-    };
-    match target {
-        GraphTarget::Default => format!("{prologue}INSERT DATA {{\n{triples_block}\n}}"),
-        GraphTarget::Named(iri) => {
-            format!("{prologue}INSERT DATA {{ GRAPH <{iri}> {{\n{triples_block}\n}} }}")
-        }
     }
 }
 
@@ -850,98 +689,6 @@ mod tests {
             .await
             .unwrap();
         assert!(is_ok_or_sparql_disabled(resp.status()));
-    }
-
-    // -----------------------------------------------------------------------
-    // parse_body_to_ntriples (pure function tests)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn parse_empty_body() {
-        let headers = HeaderMap::new();
-        let body = Bytes::new();
-        let result = parse_body_to_ntriples(&headers, &body).unwrap();
-        assert_eq!(result.lines, [] as [std::string::String; 0]);
-        assert_eq!(result.prologue, [] as [std::string::String; 0]);
-    }
-
-    #[test]
-    fn parse_ntriples_body() {
-        let mut headers = HeaderMap::new();
-        headers.insert("content-type", "application/n-triples".parse().unwrap());
-        let body = Bytes::from(
-            "<http://ex.org/s> <http://ex.org/p> \"hello\" .\n\
-             # comment line\n\
-             <http://ex.org/s> <http://ex.org/p2> \"world\" .\n",
-        );
-        let result = parse_body_to_ntriples(&headers, &body).unwrap();
-        assert_eq!(result.lines.len(), 2);
-        assert!(result.lines[0].contains("<http://ex.org/s>"));
-        assert_eq!(result.prologue, [] as [std::string::String; 0]);
-    }
-
-    #[test]
-    fn parse_turtle_extracts_prefixes() {
-        let mut headers = HeaderMap::new();
-        headers.insert("content-type", "text/turtle".parse().unwrap());
-        let body = Bytes::from(
-            "@prefix ex: <http://example.org/> .\n\
-             @base <http://example.org/base/> .\n\
-             ex:s ex:p ex:o .\n",
-        );
-        let parsed = parse_body_to_ntriples(&headers, &body).unwrap();
-        assert_eq!(parsed.prologue.len(), 2);
-        assert_eq!(parsed.prologue[0], "PREFIX ex: <http://example.org/>");
-        assert_eq!(parsed.prologue[1], "BASE <http://example.org/base/>");
-        assert_eq!(parsed.lines.len(), 1);
-        assert!(parsed.lines[0].contains("ex:s"));
-    }
-
-    #[test]
-    fn parse_unsupported_content_type() {
-        let mut headers = HeaderMap::new();
-        headers.insert("content-type", "application/rdf+xml".parse().unwrap());
-        let body = Bytes::from("<rdf:RDF/>");
-        let err = parse_body_to_ntriples(&headers, &body);
-        assert!(err.is_err());
-    }
-
-    // -----------------------------------------------------------------------
-    // build_insert_data (pure function tests)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn build_insert_data_default_graph() {
-        let parsed = ParsedBody {
-            prologue: vec![],
-            lines: vec!["<http://ex.org/s> <http://ex.org/p> \"val\" .".to_string()],
-        };
-        let sparql = build_insert_data(&GraphTarget::Default, &parsed);
-        assert!(sparql.starts_with("INSERT DATA"));
-        assert!(sparql.contains("<http://ex.org/s>"));
-        assert!(!sparql.contains("GRAPH"));
-    }
-
-    #[test]
-    fn build_insert_data_named_graph() {
-        let parsed = ParsedBody {
-            prologue: vec![],
-            lines: vec!["<http://ex.org/s> <http://ex.org/p> \"val\" .".to_string()],
-        };
-        let sparql = build_insert_data(&GraphTarget::Named("http://ex.org/g1".into()), &parsed);
-        assert!(sparql.contains("GRAPH <http://ex.org/g1>"));
-    }
-
-    #[test]
-    fn build_insert_data_with_prologue() {
-        let parsed = ParsedBody {
-            prologue: vec!["PREFIX ex: <http://example.org/>".to_string()],
-            lines: vec!["ex:s ex:p ex:o .".to_string()],
-        };
-        let sparql = build_insert_data(&GraphTarget::Default, &parsed);
-        assert!(sparql.starts_with("PREFIX ex:"));
-        assert!(sparql.contains("INSERT DATA"));
-        assert!(sparql.contains("ex:s ex:p ex:o"));
     }
 
     // -----------------------------------------------------------------------

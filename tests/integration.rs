@@ -10474,6 +10474,414 @@ async fn graph_store_get_writes_the_terms_as_ntriples() {
     );
 }
 
+/// The graphs the Graph Store tests write: the default one and a named one.
+const GRAPHS: [&str; 2] = ["default", "graph=http://example.org/people"];
+
+/// Sends `document` to the Graph Store's graph `graph` (a query string) and returns the answer.
+async fn send_document(
+    client: &Client,
+    base: &str,
+    method: reqwest::Method,
+    graph: &str,
+    (content_type, document): (&str, &str),
+) -> reqwest::Response {
+    client
+        .request(method, format!("{base}/db/default/graph-store?{graph}"))
+        .header("content-type", content_type)
+        .body(document.to_string())
+        .send()
+        .await
+        .unwrap()
+}
+
+/// The triples of the Graph Store's graph `graph`, as sorted lines of N-Triples.
+async fn graph_lines(client: &Client, base: &str, graph: &str) -> Vec<String> {
+    let resp = client
+        .get(format!("{base}/db/default/graph-store?{graph}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
+    lines.sort();
+    lines
+}
+
+/// A server whose default graph holds Alix and whose named graph holds Gus.
+async fn spawn_server_with_two_graphs(client: &Client) -> String {
+    let base = spawn_server().await;
+    for (graph, name) in GRAPHS.iter().zip(["Alix", "Gus"]) {
+        let document = format!("<http://example.org/old> <http://example.org/name> \"{name}\" .");
+        let resp = send_document(
+            client,
+            &base,
+            reqwest::Method::PUT,
+            graph,
+            ("application/n-triples", &document),
+        )
+        .await;
+        assert_eq!(resp.status(), 204, "{}", resp.text().await.unwrap());
+    }
+    base
+}
+
+/// A document with an error is refused whole: both graphs keep their triples.
+#[tokio::test]
+async fn a_refused_document_leaves_the_graphs_as_they_were() {
+    let client = Client::new();
+    let base = spawn_server_with_two_graphs(&client).await;
+    let before = [
+        graph_lines(&client, &base, GRAPHS[0]).await,
+        graph_lines(&client, &base, GRAPHS[1]).await,
+    ];
+    assert!(before[0][0].contains("Alix") && before[1][0].contains("Gus"));
+
+    let refused = [
+        // A triple without an object, alone and after a good one.
+        (
+            "application/n-triples",
+            "<http://example.org/mia> <http://example.org/name> .",
+        ),
+        (
+            "application/n-triples",
+            "<http://example.org/mia> <http://example.org/name> \"Mia\" .\nno triple",
+        ),
+        // A broken escape.
+        (
+            "application/n-triples",
+            r#"<http://example.org/mia> <http://example.org/name> "Mia\u12" ."#,
+        ),
+        (
+            "text/turtle",
+            "@prefix ex: <http://example.org/> .\nex:mia ex:name \"Mia\\u12\" .",
+        ),
+        // Characters no IRI may hold, also as an escape, in each place of an IRI.
+        (
+            "application/n-triples",
+            "<http://example.org/mi a> <http://example.org/name> \"Mia\" .",
+        ),
+        (
+            "application/n-triples",
+            "<http://example.org/mia> <http://example.org/na<me> \"Mia\" .",
+        ),
+        (
+            "application/n-triples",
+            "<http://example.org/mia> <http://example.org/knows> <http://example.org/ju\nles> .",
+        ),
+        (
+            "application/n-triples",
+            r#"<http://example.org/mia\u0020w> <http://example.org/name> "Mia" ."#,
+        ),
+        (
+            "application/n-triples",
+            r"<http://example.org/mia> <http://example.org/knows> <http://example.org/a\u003Eb> .",
+        ),
+        (
+            "application/n-triples",
+            "<http://example.org/mia> <http://example.org/age> \"30\"^^<http://example.org/a ge> .",
+        ),
+        (
+            "text/turtle",
+            "@prefix ex: <http://example.org/a b/> .\nex:mia ex:name \"Mia\" .",
+        ),
+        // No language tag: the parser takes it, and the insert after the drop refuses it.
+        (
+            "application/n-triples",
+            "<http://example.org/mia> <http://example.org/name> \"Mia\"@en-- .",
+        ),
+        // No end of the string, no such prefix, a stray brace.
+        (
+            "text/turtle",
+            "@prefix ex: <http://example.org/> .\nex:mia ex:name \"Mia",
+        ),
+        ("text/turtle", "ex:mia ex:name \"Mia\" ."),
+        (
+            "text/turtle",
+            "@prefix ex: <http://example.org/> .\nex:mia ex:name \"Mia\" . }",
+        ),
+    ];
+    for method in [reqwest::Method::PUT, reqwest::Method::POST] {
+        for graph in GRAPHS {
+            for document in refused {
+                let resp = send_document(&client, &base, method.clone(), graph, document).await;
+                let case = format!("{method} {graph} {document:?}");
+                assert_eq!(resp.status(), 400, "{case}");
+                for (graph, before) in GRAPHS.iter().zip(&before) {
+                    assert_eq!(
+                        graph_lines(&client, &base, graph).await,
+                        *before,
+                        "{graph} after {case}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A document that takes the database past its memory limit is refused with the engine's message,
+/// and the graph keeps its triples.
+#[tokio::test]
+async fn a_document_past_the_memory_limit_leaves_the_graph_as_it_was() {
+    let client = Client::new();
+    let base = spawn_server().await;
+    let resp = client
+        .post(format!("{base}/db"))
+        .json(&json!({
+            "name": "small",
+            "options": { "memory_limit_bytes": 16 * 1024 * 1024 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let url = format!("{base}/db/small/graph-store?default");
+    let send = |method: reqwest::Method, document: &str| {
+        client
+            .request(method, &url)
+            .header("content-type", "application/n-triples")
+            .body(document.to_string())
+            .send()
+    };
+    let old = "<http://example.org/old> <http://example.org/name> \"Alix\" .\n";
+    let resp = send(reqwest::Method::PUT, old).await.unwrap();
+    assert_eq!(resp.status(), 204);
+
+    let large = (0..20_000)
+        .map(|i| format!("<http://example.org/{i}> <http://example.org/name> \"Gus {i}\" .\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    for method in [reqwest::Method::PUT, reqwest::Method::POST] {
+        let resp = send(method.clone(), &large).await.unwrap();
+        assert_eq!(resp.status(), 400, "{method}");
+        let body: Value = resp.json().await.unwrap();
+        let detail = body["detail"].as_str().unwrap();
+        assert!(detail.contains("GRAFEO-S001"), "{method}: {detail}");
+        let graph = client.get(&url).send().await.unwrap();
+        assert_eq!(graph.text().await.unwrap(), old, "{method}");
+    }
+}
+
+/// A `PUT` replaces the graph it names with the document, and leaves the other graph alone.
+#[tokio::test]
+async fn a_put_replaces_one_graph_with_the_document() {
+    let triple = |name: &str, object: &str| {
+        format!("<http://example.org/mia> <http://example.org/{name}> {object} .")
+    };
+    let documents = [
+        (
+            (
+                "application/n-triples; charset=utf-8",
+                "# People\n<http://example.org/mia> <http://example.org/name> \"Mia\" . # her name\n\n\
+                 <http://example.org/mia> <http://example.org/city> \"K\\u00F6ln\" .\n",
+            ),
+            vec![triple("city", "\"Köln\""), triple("name", "\"Mia\"")],
+        ),
+        // Two triples on one line: N-Triples doesn't allow it, so at least neither may go missing.
+        (
+            (
+                "application/n-triples",
+                "<http://example.org/mia> <http://example.org/name> \"Mia\" . \
+                 <http://example.org/mia> <http://example.org/city> \"Paris\" .",
+            ),
+            vec![triple("city", "\"Paris\""), triple("name", "\"Mia\"")],
+        ),
+        // Turtle's own forms: a list of predicates and objects, a directive in either spelling, one
+        // inside a string, and an IRI beside a prefix of the same name.
+        (
+            (
+                "text/turtle",
+                "@prefix ex: <http://example.org/> . PREFIX urn: <http://example.org/urn/>\n\
+                 ex:mia ex:knows ex:jules , <urn:x:1> ;\n  ex:note \"\"\"one\n@prefix two\"\"\" .\n",
+            ),
+            vec![
+                triple("knows", "<http://example.org/jules>"),
+                triple("knows", "<urn:x:1>"),
+                triple("note", "\"one\\n@prefix two\""),
+            ],
+        ),
+        // A document without a triple empties the graph.
+        (("text/turtle", "# nobody\n"), vec![]),
+    ];
+    for (i, graph) in GRAPHS.into_iter().enumerate() {
+        for (document, want) in &documents {
+            let client = Client::new();
+            let base = spawn_server_with_two_graphs(&client).await;
+            let other = GRAPHS[1 - i];
+            let before = graph_lines(&client, &base, other).await;
+            let resp = send_document(&client, &base, reqwest::Method::PUT, graph, *document).await;
+            let case = format!("{graph} {document:?}");
+            assert_eq!(resp.status(), 204, "{case}: {}", resp.text().await.unwrap());
+            assert_eq!(graph_lines(&client, &base, graph).await, *want, "{case}");
+            assert_eq!(graph_lines(&client, &base, other).await, before, "{case}");
+        }
+    }
+}
+
+/// A `POST` adds the document to the graph. A blank node's label is its document's own, so the
+/// same document sent twice gives two nodes.
+#[tokio::test]
+async fn a_post_adds_the_document_to_the_graph() {
+    for content_type in ["application/n-triples", "text/turtle"] {
+        for (graph, name) in GRAPHS.into_iter().zip(["Alix", "Gus"]) {
+            let client = Client::new();
+            let base = spawn_server_with_two_graphs(&client).await;
+            for _ in 0..2 {
+                let resp = send_document(
+                    &client,
+                    &base,
+                    reqwest::Method::POST,
+                    graph,
+                    (
+                        content_type,
+                        "_:b <http://example.org/name> \"Mia\" .\n\
+                         _:b <http://example.org/knows> _:b .\n",
+                    ),
+                )
+                .await;
+                assert_eq!(resp.status(), 204, "{}", resp.text().await.unwrap());
+            }
+            let lines = graph_lines(&client, &base, graph).await;
+            assert_eq!(lines.len(), 5, "{content_type} {graph}: {lines:?}");
+            assert!(lines.iter().any(|line| line.contains(name)), "{lines:?}");
+            let nodes: std::collections::BTreeSet<&str> = lines
+                .iter()
+                .filter(|line| line.starts_with("_:"))
+                .filter_map(|line| line.split(' ').next())
+                .collect();
+            assert_eq!(nodes.len(), 2, "{content_type} {graph}: {lines:?}");
+            for line in lines.iter().filter(|line| line.contains("knows")) {
+                let terms: Vec<&str> = line.split(' ').collect();
+                assert_eq!(terms[0], terms[2], "one node within a document: {line}");
+            }
+        }
+    }
+}
+
+/// A `POST` that names no graph makes one for the document; a refused document makes none.
+#[tokio::test]
+async fn a_post_without_a_graph_makes_one_only_for_a_good_document() {
+    let state = grafeo_server::AppState::new_in_memory(300);
+    let base = spawn_server_from_state(state.clone()).await;
+    let client = Client::new();
+    let graphs = || {
+        let db = state.databases().get("default").unwrap().db();
+        match db.rdf_schema() {
+            grafeo_engine::SchemaInfo::Rdf(schema) => schema.named_graphs,
+            other => panic!("{other:?}"),
+        }
+    };
+    let post = |document: &'static str| {
+        client
+            .post(format!("{base}/db/default/graph-store"))
+            .header("content-type", "text/turtle")
+            .body(document)
+            .send()
+    };
+
+    assert_eq!(post("no triple").await.unwrap().status(), 400);
+    assert_eq!(graphs(), Vec::<String>::new());
+
+    let resp = post("<http://example.org/mia> <http://example.org/name> \"Mia\" .")
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let location = resp.headers()["location"].to_str().unwrap().to_string();
+    let (_, graph) = location.split_once('?').unwrap();
+    assert_eq!(graphs(), [graph.strip_prefix("graph=").unwrap()]);
+    let made = client.get(format!("{base}{location}")).send().await;
+    assert_eq!(made.unwrap().status(), 200, "{location}");
+    assert_eq!(
+        graph_lines(&client, &base, graph).await,
+        ["<http://example.org/mia> <http://example.org/name> \"Mia\" ."]
+    );
+
+    // Without a triple the graph is there, empty.
+    assert_eq!(post("").await.unwrap().status(), 201);
+    assert_eq!(graphs().len(), 2);
+}
+
+/// Documents put at once into a graph that isn't there yet: each takes its turn, so the graph
+/// ends with one of them, whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn documents_put_at_once_into_a_new_graph_do_not_mix() {
+    let client = Client::new();
+    let base = spawn_server().await;
+    for round in 0..20 {
+        let graph = format!("graph=http://example.org/round/{round}");
+        let puts = ["Alix", "Gus", "Mia", "Jules"].map(|name| {
+            let (client, base, graph) = (client.clone(), base.clone(), graph.clone());
+            tokio::spawn(async move {
+                let document: String = (0..50)
+                    .map(|i| {
+                        format!(
+                            "<http://example.org/{name}/{i}> <http://example.org/of> \"{name}\" .\n"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .concat();
+                let content = ("application/n-triples", document.as_str());
+                send_document(&client, &base, reqwest::Method::PUT, &graph, content)
+                    .await
+                    .status()
+            })
+        });
+        for put in puts {
+            assert_eq!(put.await.unwrap(), 204, "round {round}");
+        }
+        let lines = graph_lines(&client, &base, &graph).await;
+        let name = lines[0].rsplit('"').nth(1).unwrap();
+        assert!(
+            lines.len() == 50 && lines.iter().all(|line| line.contains(name)),
+            "round {round}: {} triples, not only {name}'s",
+            lines.len()
+        );
+    }
+}
+
+/// While a graph is replaced again and again, a reader sees one document or the other, whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_sees_the_old_document_or_the_new_one() {
+    let client = Client::new();
+    let base = spawn_server().await;
+    let document = |name: &str| -> String {
+        (0..200)
+            .map(|i| format!("<http://example.org/{i}> <http://example.org/name> \"{name}\" ."))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let documents = [document("Alix"), document("Gus")];
+    let put = |i: usize| {
+        let (client, base, document) = (client.clone(), base.clone(), documents[i % 2].clone());
+        async move {
+            let content = ("application/n-triples", document.as_str());
+            let resp =
+                send_document(&client, &base, reqwest::Method::PUT, GRAPHS[1], content).await;
+            assert_eq!(resp.status(), 204);
+        }
+    };
+    put(0).await;
+    let writer = tokio::spawn({
+        let puts: Vec<_> = (1..40).map(put).collect();
+        async move {
+            for put in puts {
+                put.await;
+            }
+        }
+    });
+    while !writer.is_finished() {
+        let lines = graph_lines(&client, &base, GRAPHS[1]).await;
+        let of_alix = lines.iter().filter(|line| line.contains("Alix")).count();
+        assert_eq!(lines.len(), 200);
+        assert!(
+            of_alix == 0 || of_alix == 200,
+            "{of_alix} of 200 are Alix's"
+        );
+    }
+    writer.await.unwrap();
+}
+
 #[cfg(feature = "bolt")]
 #[tokio::test]
 async fn bolt_returns_rdf_terms_as_plain_values() {
@@ -11197,6 +11605,7 @@ async fn gwp_refuses_a_parameter_grafeo_cannot_represent() {
         past_the_last.clone(),
         Value::List(vec![new_year(2024), past_the_last]),
         in_a_record,
+        Value::UnsignedInteger(1 << 63),
     ] {
         let params = std::collections::HashMap::from([
             ("good".to_string(), Value::Integer(1)),
@@ -11216,6 +11625,44 @@ async fn gwp_refuses_a_parameter_grafeo_cannot_represent() {
             )
         );
     }
+    session.close().await.unwrap();
+}
+
+/// A duration longer than GWP can hold fails the statement, and the session goes on.
+#[cfg(feature = "gwp")]
+#[tokio::test]
+async fn gwp_refuses_to_send_a_duration_it_cannot_hold() {
+    use gwp::types::{Duration, Value};
+    let (_http, gwp_endpoint) = spawn_server_with_gwp().await;
+    let conn = gwp::client::GqlConnection::connect(&gwp_endpoint)
+        .await
+        .unwrap();
+    let mut session = conn.create_session().await.unwrap();
+
+    let mut cursor = session
+        .execute_simple("RETURN DURATION 'P200000D' AS span")
+        .await
+        .unwrap();
+    let status = cursor.summary().await.unwrap().cloned().unwrap().status;
+    let status = status.unwrap();
+    assert_eq!(
+        (status.code.as_str(), status.message.as_str()),
+        (
+            gwp::status::DATA_EXCEPTION,
+            "column `span` holds a value that GWP cannot represent"
+        )
+    );
+
+    let mut cursor = session
+        .execute_simple("RETURN DURATION 'P100000D' AS span")
+        .await
+        .unwrap();
+    let rows = cursor.collect_rows().await.unwrap();
+    let days = Duration {
+        months: 0,
+        nanoseconds: 100_000 * 86_400_000_000_000,
+    };
+    assert_eq!(rows, vec![vec![Value::Duration(days)]]);
     session.close().await.unwrap();
 }
 

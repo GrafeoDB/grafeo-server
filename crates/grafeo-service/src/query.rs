@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use grafeo_common::types::rdf::escape_iri;
 use grafeo_engine::auth::Identity;
 use grafeo_engine::database::QueryResult;
 
@@ -480,6 +481,68 @@ impl QueryService {
         Ok(results)
     }
 
+    /// Writes an RDF document into `graph` (`None`: the default graph) in one
+    /// transaction: `first`, a SPARQL update that drops or creates the graph,
+    /// then the triples of `text` (Turtle or N-Triples).
+    ///
+    /// The document is read before the transaction starts, so one with an
+    /// error changes nothing. A write that fails or passes its deadline is
+    /// rolled back whole. The writes into one database take turns.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn write_graph(
+        databases: &DatabaseManager,
+        metrics: &Metrics,
+        db_name: &str,
+        first: Option<String>,
+        graph: Option<String>,
+        text: String,
+        timeout: Option<Duration>,
+        policy: RemotePolicy,
+        identity: Option<Identity>,
+    ) -> Result<(), ServiceError> {
+        let entry = databases.get_available(db_name)?;
+        let started = Instant::now();
+        let deadline = timeout.map(|t| started + t);
+        let result = run_with_timeout(timeout, move || {
+            let db = entry.db();
+            let mut session = remote_session(&db, identity, policy);
+            if !session.identity().can_write() {
+                return Err(ServiceError::Forbidden("write access required".to_string()));
+            }
+            let triples = read_triples(&text)?;
+            let _turn = match time_left(deadline)? {
+                Some(left) => entry.graph_writes.try_lock_for(left),
+                None => Some(entry.graph_writes.lock()),
+            }
+            .ok_or(ServiceError::Timeout)?;
+            session.set_query_timeout(time_left(deadline)?);
+            session
+                .begin_transaction()
+                .map_err(ServiceError::from_engine)?;
+            let written = first
+                .map_or(Ok(()), |update| {
+                    dispatch_query(&session, &update, Language::Sparql, None).map(drop)
+                })
+                .and_then(|()| insert_triples(&session, graph.as_deref(), triples))
+                // Past the deadline the caller has its timeout answer, so the write must not commit.
+                .and_then(|()| time_left(deadline).map(drop));
+            if let Err(e) = written {
+                let _ = session.rollback();
+                return Err(e);
+            }
+            session.commit().map_err(ServiceError::from_engine)
+        })
+        .await;
+
+        match &result {
+            Ok(()) => {
+                metrics.record_query(Language::Sparql, started.elapsed().as_micros() as u64);
+            }
+            Err(_) => metrics.record_query_error(Language::Sparql),
+        }
+        result
+    }
+
     /// Dispatch a query on an existing engine session by language string.
     ///
     /// For transport crates (Bolt, GWP) that manage their own engine sessions.
@@ -505,6 +568,76 @@ impl QueryService {
             .get(session_id, ttl_secs, None)
             .ok_or(ServiceError::SessionNotFound)
     }
+}
+
+// ---------------------------------------------------------------------------
+// RDF documents
+// ---------------------------------------------------------------------------
+
+/// Whether `iri` has only characters that an IRI may hold: no space or control character, and none
+/// of `<>"{}|^` or a backtick or backslash.
+pub fn is_legal_iri(iri: &str) -> bool {
+    // A document writes the others as escapes, so a legal IRI comes back as it is.
+    matches!(escape_iri(iri), std::borrow::Cow::Borrowed(_))
+}
+
+/// The triples of the RDF document `text`, in Turtle or in its subset N-Triples. The parser gives
+/// the document's blank nodes labels that no other document has.
+#[cfg(feature = "sparql")]
+fn read_triples(text: &str) -> Result<Vec<grafeo_core::graph::rdf::Triple>, ServiceError> {
+    use grafeo_core::graph::rdf::{Term, turtle::TurtleParser};
+
+    let triples = TurtleParser::new()
+        .parse(text)
+        .map_err(|e| ServiceError::BadRequest(e.to_string()))?;
+    // The parser takes any character in an IRI.
+    for triple in &triples {
+        for term in [triple.subject(), triple.predicate(), triple.object()] {
+            let iri = match term {
+                Term::Iri(iri) => iri.as_str(),
+                Term::Literal(literal) => literal.datatype(),
+                _ => continue,
+            };
+            if !is_legal_iri(iri) {
+                return Err(ServiceError::BadRequest(format!(
+                    "<{}> has a character that an IRI cannot hold",
+                    escape_iri(iri)
+                )));
+            }
+        }
+    }
+    Ok(triples)
+}
+
+#[cfg(feature = "sparql")]
+fn insert_triples(
+    session: &grafeo_engine::Session,
+    graph: Option<&str>,
+    triples: Vec<grafeo_core::graph::rdf::Triple>,
+) -> Result<(), ServiceError> {
+    session
+        .insert_triples(graph, triples)
+        .map(drop)
+        .map_err(statement_error)
+}
+
+#[cfg(not(feature = "sparql"))]
+fn read_triples(_: &str) -> Result<Vec<()>, ServiceError> {
+    Err(no_sparql())
+}
+
+#[cfg(not(feature = "sparql"))]
+fn insert_triples(
+    _: &grafeo_engine::Session,
+    _: Option<&str>,
+    _: Vec<()>,
+) -> Result<(), ServiceError> {
+    Err(no_sparql())
+}
+
+#[cfg(not(feature = "sparql"))]
+fn no_sparql() -> ServiceError {
+    ServiceError::BadRequest("sparql support not enabled in this build".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -584,14 +717,18 @@ fn dispatch_query(
         }
     };
 
-    // The shared engine-error mapping: a permission error is Forbidden, a
-    // write conflict TransactionConflict, a closed database Unavailable, a
-    // timeout Timeout. A query's other failures stay BadRequest with their
-    // message, internal kinds included, as before 0.6.
-    result.map_err(|e| match ServiceError::from_engine(e) {
+    result.map_err(statement_error)
+}
+
+/// The shared engine-error mapping: a permission error is Forbidden, a
+/// write conflict TransactionConflict, a closed database Unavailable, a
+/// timeout Timeout. A statement's other failures stay BadRequest with their
+/// message, internal kinds included, as before 0.6.
+fn statement_error(error: grafeo_common::Error) -> ServiceError {
+    match ServiceError::from_engine(error) {
         ServiceError::Internal(msg) => ServiceError::BadRequest(msg),
         other => other,
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1322,6 +1459,92 @@ mod tests {
             matches!(err, ServiceError::Forbidden(_)),
             "expected Forbidden, got: {err:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // write_graph
+    // -----------------------------------------------------------------------
+
+    /// The client, the server and the clock each refuse the write with their own error, and the
+    /// graph that the write would have dropped first keeps its triple. Who may not write hears so
+    /// before the document is read.
+    #[cfg(feature = "sparql")]
+    #[tokio::test]
+    async fn a_refused_graph_write_keeps_the_graph() {
+        let s = state();
+        let write = |object: &str, role, read_only, timeout| {
+            QueryService::write_graph(
+                s.databases(),
+                s.metrics(),
+                "default",
+                Some("DROP SILENT DEFAULT".to_string()),
+                None,
+                format!("<http://example.org/p> <http://example.org/name> {object} ."),
+                timeout,
+                RemotePolicy {
+                    read_only,
+                    ..RemotePolicy::default()
+                },
+                Some(Identity::new("mia", [role])),
+            )
+        };
+        use grafeo_engine::auth::Role;
+        write("\"Alix\"", Role::ReadWrite, false, None)
+            .await
+            .unwrap();
+
+        let reader = write("no term", Role::ReadOnly, false, None).await;
+        assert!(
+            matches!(reader, Err(ServiceError::Forbidden(_))),
+            "{reader:?}"
+        );
+        let server = write("no term", Role::Admin, true, None).await;
+        assert!(
+            matches!(server, Err(ServiceError::Forbidden(_))),
+            "{server:?}"
+        );
+        let late = write("\"Gus\"", Role::Admin, false, Some(Duration::from_nanos(1))).await;
+        assert!(matches!(late, Err(ServiceError::Timeout)), "{late:?}");
+
+        let db = s.databases().get("default").unwrap().db();
+        let names = db
+            .execute_sparql("SELECT ?name WHERE { ?p <http://example.org/name> ?name }")
+            .unwrap();
+        assert_eq!(names.rows().len(), 1);
+        assert!(format!("{:?}", names.rows()[0][0]).contains("Alix"));
+    }
+
+    /// Writes into the graph store take turns. One whose turn doesn't come within its timeout
+    /// writes nothing, also when the turn comes just then.
+    #[cfg(feature = "sparql")]
+    #[test]
+    fn a_graph_write_waits_for_its_turn_within_its_timeout() {
+        let s = state();
+        let entry = s.databases().get("default").unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let write = |timeout| {
+            runtime.block_on(QueryService::write_graph(
+                s.databases(),
+                s.metrics(),
+                "default",
+                Some("DROP SILENT DEFAULT".to_string()),
+                None,
+                "<http://example.org/p> <http://example.org/name> \"Mia\" .".to_string(),
+                timeout,
+                RemotePolicy::default(),
+                None,
+            ))
+        };
+        let turn = entry.graph_writes.lock();
+        let waited = write(Some(Duration::from_millis(50)));
+        assert!(matches!(waited, Err(ServiceError::Timeout)), "{waited:?}");
+        drop(turn);
+        write(None).unwrap();
+        let names = entry
+            .db()
+            .execute_sparql("SELECT ?name WHERE { ?p <http://example.org/name> ?name }")
+            .unwrap();
+        assert_eq!(names.rows().len(), 1);
     }
 
     // -----------------------------------------------------------------------
