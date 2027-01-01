@@ -2,18 +2,18 @@
 """The licence texts of the third-party Rust crates in the Docker images of Grafeo Server.
 
 Usage:
-    python scripts/third_party_licenses.py write   # after a change of Cargo.lock
-    python scripts/third_party_licenses.py check   # CI: the tracked file is up to date
-    python scripts/third_party_licenses.py std     # after a toolchain bump, needs rust-src
+    python3 scripts/third_party_licenses.py write   # after a change of Cargo.lock
+    python3 scripts/third_party_licenses.py check   # CI: the tracked file is up to date
+    python3 scripts/third_party_licenses.py std     # after a toolchain bump, needs rust-src
 
 `LICENSE-THIRD-PARTY` holds each text once, under the names of its crates. It is one list for all
 images, so it names crates that some of them do not contain. The Dockerfile copies the tracked
 file and runs none of this. The Studio has a list of its own, `licenses/THIRD-PARTY.txt`, for its
 JavaScript. From grafeo's script of the same name.
 
-A crate's texts are the licence and notice files in its published source. One that is published
-without any has its text in `scripts/third_party_licenses/`, taken from its repository, and so
-does the Rust standard library, which is part of every binary.
+A crate's texts are the licence and notice files in its published source. What one is published
+without is in `scripts/third_party_licenses/`, taken from its repository, and so is the text of
+the Rust standard library, which is part of every binary.
 """
 
 import json
@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 EXTRA = ROOT / "scripts" / "third_party_licenses"
 STANDARD_LIBRARY = EXTRA / "rust-standard-library.txt"
 OUTPUTS = ["LICENSE-THIRD-PARTY"]
-COMMAND = "python scripts/third_party_licenses.py write"
+COMMAND = "python3 scripts/third_party_licenses.py write"
 
 TARGETS = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 # What the Dockerfile builds: the arguments of each image's `cargo build`.
@@ -38,15 +38,17 @@ BUILDS = [
     [],
     ["--features", "full"],
 ]
-# Crates published without a licence text, and the file in EXTRA that has it. Three have none in
-# their repository either: mownstr and prefetch-index have the text of another crate of their
-# author, sophia_api and ptr_hash, and fxhash has the notice in its source and the text it names.
+# Crates published without a licence text, and the file in EXTRA that has it. grafeo-core comes with
+# the licence of its Unicode data only. Three have none in their repository either: mownstr and
+# prefetch-index have the text of another crate of their author, sophia_api and ptr_hash, and
+# fxhash has the notice in its source and the MIT text, a choice that it names.
 WITHOUT_TEXT = {
     "bitcannon": "apache-2.0.txt",
     "flatbuffers": "flatbuffers.txt",
     "fxhash": "fxhash.txt",
     "grafeo-adapters": "apache-2.0.txt",
     "grafeo-common": "apache-2.0.txt",
+    "grafeo-core": "apache-2.0.txt",
     "grafeo-engine": "apache-2.0.txt",
     "grafeo-storage": "apache-2.0.txt",
     "hf-hub": "apache-2.0.txt",
@@ -187,8 +189,8 @@ def sections(crates):
         crates, key=lambda crate: (crate[0], str(crate[2]))
     ):
         files = license_files(expression, folder)
-        if not files and name in WITHOUT_TEXT:
-            files = [EXTRA / WITHOUT_TEXT[name]]
+        if name in WITHOUT_TEXT:
+            files.append(EXTRA / WITHOUT_TEXT[name])
         texts = [text for text in map(read_text, files) if text]
         if not texts:
             missing.append(f"{name} ({expression or 'no licence named'})")
@@ -251,7 +253,7 @@ def standard_library():
     if first != f"Rust {toolchain()}":
         raise LicenseError(
             f"{STANDARD_LIBRARY.name} is of {first}, the toolchain is {toolchain()}. Run "
-            "`rustup component add rust-src`, `python scripts/third_party_licenses.py std` and "
+            "`rustup component add rust-src`, `python3 scripts/third_party_licenses.py std` and "
             f"`{COMMAND}`."
         )
     return (["The Rust standard library"], text)

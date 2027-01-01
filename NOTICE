@@ -5,8 +5,9 @@ This product includes software developed at
 https://github.com/GrafeoDB/grafeo-server and
 https://github.com/GrafeoDB/grafeo
 
-This product includes data from the Unicode Character Database,
-Copyright 1991-2026 Unicode, Inc., under the Unicode License V3:
-see LICENSE-UNICODE.
+This product includes data from the Unicode Character Database, under the
+Unicode License V3. LICENSE-UNICODE has the copyright notice of Grafeo's own
+Unicode data, and LICENSE-THIRD-PARTY those of the Rust standard library and
+of the other crates.
 
 Licensed under the Apache License, Version 2.0.
