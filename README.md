@@ -733,4 +733,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, code style and pul
 
 ## License
 
-Apache-2.0. The Docker images hold the licences of the software in them under `/usr/share/doc/grafeo-server/`; the Studio serves those of its packages at `/studio/licenses/THIRD-PARTY.txt`.
+Apache-2.0. The Docker images include the server and Rust dependency licence texts under `/usr/share/doc/grafeo-server/`; the Studio serves the production package notices at `/studio/licenses/THIRD-PARTY.txt`.
