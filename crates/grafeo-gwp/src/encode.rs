@@ -8,10 +8,12 @@ use gwp::types::Value as GwpValue;
 use grafeo_common::types::Time;
 use grafeo_service::tagged::{point_tag, tagged_value};
 
-/// Converts a grafeo-engine `Value` to a GWP `Value`.
-pub fn grafeo_to_gwp(value: &grafeo_common::Value) -> GwpValue {
+/// Converts a grafeo-engine `Value` to a GWP `Value`; `None` for a duration
+/// whose days and time are more nanoseconds than GWP's INT64 holds (about
+/// 292 years), and for a value that holds one.
+pub fn grafeo_to_gwp(value: &grafeo_common::Value) -> Option<GwpValue> {
     use grafeo_common::Value;
-    match value {
+    Some(match value {
         Value::Bool(b) => GwpValue::Boolean(*b),
         Value::Int64(i) => GwpValue::Integer(*i),
         Value::Float64(f) => GwpValue::Float(*f),
@@ -51,7 +53,10 @@ pub fn grafeo_to_gwp(value: &grafeo_common::Value) -> GwpValue {
         },
         Value::Duration(d) => GwpValue::Duration(gwp::types::Duration {
             months: d.months(),
-            nanoseconds: d.days() * 86_400_000_000_000 + d.nanos(),
+            nanoseconds: i64::try_from(
+                i128::from(d.days()) * 86_400_000_000_000 + i128::from(d.nanos()),
+            )
+            .ok()?,
         }),
         Value::ZonedDatetime(zdt) => {
             // GWP has no seconds in an offset, so they go into the local time: the instant stays.
@@ -71,15 +76,19 @@ pub fn grafeo_to_gwp(value: &grafeo_common::Value) -> GwpValue {
                 offset_minutes,
             })
         }
-        Value::List(items) => GwpValue::List(items.iter().map(grafeo_to_gwp).collect()),
+        Value::List(items) => {
+            GwpValue::List(items.iter().map(grafeo_to_gwp).collect::<Option<_>>()?)
+        }
         Value::Map(map) => {
             let fields: Vec<gwp::types::Field> = map
                 .iter()
-                .map(|(k, v)| gwp::types::Field {
-                    name: k.to_string(),
-                    value: grafeo_to_gwp(v),
+                .map(|(k, v)| {
+                    Some(gwp::types::Field {
+                        name: k.to_string(),
+                        value: grafeo_to_gwp(v)?,
+                    })
                 })
-                .collect();
+                .collect::<Option<_>>()?;
             GwpValue::Record(gwp::types::Record { fields })
         }
         Value::Vector(v) => {
@@ -89,11 +98,11 @@ pub fn grafeo_to_gwp(value: &grafeo_common::Value) -> GwpValue {
             let fields = vec![
                 gwp::types::Field {
                     name: "nodes".to_string(),
-                    value: GwpValue::List(nodes.iter().map(grafeo_to_gwp).collect()),
+                    value: GwpValue::List(nodes.iter().map(grafeo_to_gwp).collect::<Option<_>>()?),
                 },
                 gwp::types::Field {
                     name: "edges".to_string(),
-                    value: GwpValue::List(edges.iter().map(grafeo_to_gwp).collect()),
+                    value: GwpValue::List(edges.iter().map(grafeo_to_gwp).collect::<Option<_>>()?),
                 },
             ];
             GwpValue::Record(gwp::types::Record { fields })
@@ -144,12 +153,12 @@ pub fn grafeo_to_gwp(value: &grafeo_common::Value) -> GwpValue {
         },
         // GWP has no RDF term: a literal of a known XSD type as that value,
         // any other term as its text.
-        Value::RdfTerm(term) => grafeo_to_gwp(&term.export_value()),
+        Value::RdfTerm(term) => grafeo_to_gwp(&term.export_value())?,
         // GWP has no point type: the tagged record grafeo's bindings use in
         // JSON, `{"$point": {"crs": ..., "longitude": ..., "latitude": ...}}`.
-        Value::Point(point) => grafeo_to_gwp(&point_tag(point)),
+        Value::Point(point) => grafeo_to_gwp(&point_tag(point))?,
         _ => GwpValue::Null,
-    }
+    })
 }
 
 /// The time at the same instant with the seconds of `offset` taken off: GWP has whole minutes in
@@ -234,7 +243,7 @@ fn gwp_to_grafeo(value: &GwpValue) -> Option<grafeo_common::Value> {
         GwpValue::Null => Some(Value::Null),
         GwpValue::Boolean(b) => Some(Value::Bool(*b)),
         GwpValue::Integer(i) => Some(Value::Int64(*i)),
-        GwpValue::UnsignedInteger(u) => Some(Value::Int64(*u as i64)),
+        GwpValue::UnsignedInteger(u) => i64::try_from(*u).ok().map(Value::Int64),
         GwpValue::Float(f) => Some(Value::Float64(*f)),
         GwpValue::String(s) => Some(Value::String(s.as_str().into())),
         GwpValue::Bytes(b) => Some(Value::Bytes(b.clone().into())),
@@ -303,6 +312,11 @@ fn gwp_to_grafeo(value: &GwpValue) -> Option<grafeo_common::Value> {
 mod tests {
     use super::*;
     use grafeo_common::Value;
+
+    /// The GWP value of `value`, which has one.
+    fn grafeo_to_gwp(value: &Value) -> GwpValue {
+        super::grafeo_to_gwp(value).unwrap()
+    }
 
     #[test]
     fn rdf_terms_become_plain_values() {
@@ -604,6 +618,35 @@ mod tests {
         });
 
         assert_eq!(gwp_to_grafeo(&parameter), None);
+    }
+
+    /// An unsigned integer past the last INT64 has no value in grafeo, and is not read as a
+    /// negative one.
+    #[test]
+    fn an_unsigned_integer_past_the_last_int64_is_no_parameter() {
+        let last = u64::try_from(i64::MAX).unwrap();
+        for (unsigned, expected) in [
+            (0, Some(Value::Int64(0))),
+            (last, Some(Value::Int64(i64::MAX))),
+            (last + 1, None),
+            (u64::MAX, None),
+        ] {
+            let parameter = GwpValue::UnsignedInteger(unsigned);
+            assert_eq!(gwp_to_grafeo(&parameter), expected, "{unsigned}");
+        }
+    }
+
+    /// Every duration of GWP has a value in grafeo that reads back as the same one.
+    #[test]
+    fn the_longest_durations_of_gwp_are_parameters() {
+        for nanoseconds in [i64::MIN, -1, 0, i64::MAX] {
+            let parameter = GwpValue::Duration(gwp::types::Duration {
+                months: -7,
+                nanoseconds,
+            });
+            let value = gwp_to_grafeo(&parameter).unwrap();
+            assert_eq!(grafeo_to_gwp(&value), parameter);
+        }
     }
 
     #[test]
