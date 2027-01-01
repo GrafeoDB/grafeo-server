@@ -1280,15 +1280,25 @@ impl ResultStream for GrafeoResultStream {
 
             StreamPhase::Rows { offset } => {
                 let end = (offset + self.batch_size).min(self.result.rows().len());
-                let rows: Vec<proto::Row> = self.result.rows()[offset..end]
-                    .iter()
-                    .map(|row| proto::Row {
-                        values: row
-                            .iter()
-                            .map(|v| proto::Value::from(grafeo_to_gwp(v)))
-                            .collect(),
-                    })
-                    .collect();
+                let mut rows = Vec::with_capacity(end - offset);
+                for row in &self.result.rows()[offset..end] {
+                    let mut values = Vec::with_capacity(row.len());
+                    for (column, value) in row.iter().enumerate() {
+                        let Some(value) = grafeo_to_gwp(value) else {
+                            let error = GqlError::status(
+                                status::DATA_EXCEPTION,
+                                format!(
+                                    "column `{}` holds a value that GWP cannot represent",
+                                    self.result.columns[column]
+                                ),
+                            );
+                            self.phase = StreamPhase::Done;
+                            return Poll::Ready(Some(Err(error)));
+                        };
+                        values.push(proto::Value::from(value));
+                    }
+                    rows.push(proto::Row { values });
+                }
 
                 let frame = ResultFrame::Batch(proto::RowBatch { rows });
 
@@ -1463,6 +1473,65 @@ mod tests {
             }
         }
         frames
+    }
+
+    /// GWP has a duration's days and time in one INT64 of nanoseconds. A duration past it ends the
+    /// result with an error that names the column, also inside a list, and never with another
+    /// duration.
+    #[tokio::test]
+    async fn a_duration_past_what_gwp_holds_ends_the_result() {
+        use grafeo_common::types::Duration;
+        // (days, nanoseconds of the day) and the nanoseconds of GWP.
+        let cases = [
+            ((106_751, 85_636_854_775_807), Some(i64::MAX)),
+            ((106_751, 85_636_854_775_808), None),
+            // The days alone are past it, the whole is not.
+            ((106_752, -763_145_224_193), Some(i64::MAX)),
+            ((106_752, 0), None),
+            ((-106_751, -85_636_854_775_808), Some(i64::MIN)),
+            ((-106_751, -85_636_854_775_809), None),
+            ((200_000, 0), None),
+            ((-200_000, 0), None),
+            ((i64::MAX, i64::MAX), None),
+        ];
+        for ((days, nanos), expected) in cases {
+            let duration = Value::Duration(Duration::new(3, days, nanos));
+            for value in [duration.clone(), Value::List(vec![duration].into())] {
+                let columns = vec!["id".to_string(), "span".to_string()];
+                let rows = vec![vec![Value::Int64(1), value.clone()]];
+                let result = QueryResult::from_rows(columns, rows).unwrap();
+                let mut stream = Box::pin(GrafeoResultStream::from_query_result(result));
+                let mut next = async || poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
+
+                assert!(matches!(next().await, Some(Ok(ResultFrame::Header(_)))));
+                match (next().await, expected) {
+                    (Some(Ok(ResultFrame::Batch(batch))), Some(nanoseconds)) => {
+                        let sent = GwpValue::from(batch.rows[0].values[1].clone());
+                        let sent = match sent {
+                            GwpValue::List(items) => items[0].clone(),
+                            sent => sent,
+                        };
+                        let expected = gwp::types::Duration {
+                            months: 3,
+                            nanoseconds,
+                        };
+                        assert_eq!(sent, GwpValue::Duration(expected), "{value:?}");
+                    }
+                    (Some(Err(error)), None) => {
+                        let status = error.gql_status().unwrap();
+                        assert_eq!(
+                            (status.code.as_str(), status.message.as_str()),
+                            (
+                                "22000",
+                                "column `span` holds a value that GWP cannot represent"
+                            )
+                        );
+                        assert!(next().await.is_none());
+                    }
+                    (frame, _) => panic!("{value:?} gives {frame:?}"),
+                }
+            }
+        }
     }
 
     /// A timeout and an unavailable database have their own GQLSTATUS, and
