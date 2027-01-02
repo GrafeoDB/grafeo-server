@@ -2,7 +2,7 @@
 
 All notable changes to grafeo-server, the Grafeo graph database server (HTTP, GWP and Bolt).
 
-## [0.6.5] - 2027-01-01
+## [0.6.5] - 2027-01-02
 
 On grafeo 0.6.5, a correctness release: many queries that returned wrong rows, or changed the wrong data without an error, now give the right result or a clear error. A query that ran on 0.6.4 can therefore fail or return something else; see [Upgrading to 0.6](https://docs.grafeo.dev/get-started/upgrading/0.6/).
 
@@ -15,6 +15,8 @@ On grafeo 0.6.5, a correctness release: many queries that returned wrong rows, o
 - **grafeo 0.6.5**: names in subqueries and sort keys are checked, a null in a `MERGE` pattern is an error, and so is a `CAST` of text that gives no date, time or datetime. Over HTTP these answer 400 `bad_request`.
 - **An offset with seconds is written in full over HTTP**: `{"$time": "12:34:56+02:05:59"}`, where the seconds were left out, and a parameter in that form is the time. The same holds for `$zoned_datetime`.
 - **The graph store holds documents to the grammar of Turtle and N-Triples**: a statement without its final `.`, an `@prefix` without its `:` or `.`, an unknown escape such as `\x` and a language tag such as `@en--` were accepted and now answer 400, so an upload that worked on 0.6.4 can fail. For now, a Turtle statement that starts with a prefix whose name begins with `base` or `prefix`, such as `base:`, is refused too.
+- **The length of a statement has a limit**: one with more than 524,288 opening brackets (`(`, `[` and `{`), or a Cypher statement with more than 104,857 comparisons, answers 400 `bad_request` and can be split or take its values as parameters. The same holds for graph store documents and schema files, and a `CREATE PROCEDURE` may have 819 brackets.
+- **A SHACL path that refers to itself is refused**: the validation answers 400 `bad_request`.
 
 ### Fixed
 
