@@ -22,9 +22,11 @@ use uuid::Uuid;
 use grafeo_service::ServiceState;
 use grafeo_service::admin::AdminService;
 use grafeo_service::error::ServiceError;
+use grafeo_service::metrics::Language;
 use grafeo_service::query::{QueryService, run_with_timeout, time_left};
 use grafeo_service::search::SearchService;
 use grafeo_service::session::roll_back_after_conflict;
+use grafeo_service::stack::with_stack_for;
 
 use crate::encode::{convert_params, grafeo_to_gwp};
 
@@ -563,16 +565,16 @@ impl GqlBackend for GrafeoBackend {
                     Some(lang.as_str()),
                     params_opt.as_ref(),
                 )
-            } else if params.is_empty() {
-                session
-                    .engine_session
-                    .execute(&statement)
-                    .map_err(ServiceError::from_engine)
             } else {
-                session
-                    .engine_session
-                    .execute_with_params(&statement, params)
+                let engine = &session.engine_session;
+                with_stack_for(&statement, Language::Gql, || {
+                    if params.is_empty() {
+                        engine.execute(&statement)
+                    } else {
+                        engine.execute_with_params(&statement, params)
+                    }
                     .map_err(ServiceError::from_engine)
+                })
             };
             if roll_back_after_conflict(&mut session.engine_session, &result) {
                 session.rolled_back = true;

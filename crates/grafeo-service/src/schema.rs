@@ -6,6 +6,8 @@
 use grafeo_engine::GrafeoDB;
 
 use crate::error::ServiceError;
+use crate::metrics::Language;
+use crate::stack::with_stack_for;
 use crate::types::DatabaseType;
 
 /// Validates that a string is a safe identifier for use in query labels.
@@ -28,12 +30,13 @@ pub fn load_schema(
     content: &[u8],
     db: &GrafeoDB,
 ) -> Result<(), ServiceError> {
-    match db_type {
+    let text = String::from_utf8_lossy(content);
+    with_stack_for(&text, Language::Sparql, || match db_type {
         DatabaseType::Lpg | DatabaseType::Rdf => Ok(()),
         DatabaseType::OwlSchema => load_owl(content, db),
         DatabaseType::RdfsSchema => load_rdfs(content, db),
         DatabaseType::JsonSchema => load_json_schema(content, db),
-    }
+    })
 }
 
 /// Load an OWL ontology into an RDF database.

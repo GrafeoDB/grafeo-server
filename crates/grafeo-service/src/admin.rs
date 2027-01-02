@@ -668,6 +668,7 @@ impl AdminService {
 
         tokio::task::spawn_blocking(move || {
             let session = entry.db().session();
+            refuse_path_within_itself(&session, &shapes)?;
             let report = if let Some(ref dg) = data_graph {
                 session.validate_shacl_graph(dg, &shapes)
             } else {
@@ -707,6 +708,34 @@ impl AdminService {
             "shacl feature not enabled".to_owned(),
         )))
     }
+}
+
+/// Refuses a shapes graph with a path that refers to itself (`_:p sh:inversePath _:p`), which
+/// SHACL has no meaning for.
+// shortcut: checks paths only, drop this once the engine checks its shapes graph (grafeo 0.6.6).
+#[cfg(feature = "shacl")]
+fn refuse_path_within_itself(
+    session: &grafeo_engine::Session,
+    shapes_graph: &str,
+) -> Result<(), ServiceError> {
+    let parts = "sh:inversePath|sh:alternativePath|sh:zeroOrMorePath|sh:oneOrMorePath|\
+                 sh:zeroOrOnePath|rdf:first|rdf:rest";
+    let question = format!(
+        "PREFIX sh: <http://www.w3.org/ns/shacl#> \
+         PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
+         ASK {{ GRAPH <{}> {{ ?shape sh:path ?path . ?path ({parts})* ?part . \
+         ?part ({parts})+ ?part }} }}",
+        grafeo_common::types::rdf::escape_iri(shapes_graph)
+    );
+    let answer = session
+        .execute_sparql(&question)
+        .map_err(ServiceError::from_engine)?;
+    if answer.rows()[0][0] == grafeo_common::Value::Bool(true) {
+        return Err(ServiceError::BadRequest(
+            "a path of the shapes graph refers to itself".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Takes `db_name` out of the registry, compacts it and puts it back, also
