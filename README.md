@@ -322,7 +322,7 @@ curl -X POST http://localhost:7474/batch \
 
 ### Upserts
 
-Create or update many nodes or edges by a key property in one all-or-nothing statement. Rows are plain JSON objects. A node row with no value for the key is skipped, and so is an edge row whose `src` or `dst` matches no node; `skipped_rows` lists their indexes. Add `"graph": "name"` to write into a named graph (404 if it does not exist). The body is limited by `GRAFEO_MAX_BODY_SIZE`.
+Create or update many nodes or edges by a key property in one all-or-nothing statement. Rows are plain JSON objects, and a date or another typed value is tagged as in a query parameter (`{"$date": "2026-12-01"}`). A node row with no value for the key is skipped, and so is an edge row whose `src` or `dst` matches no node; `skipped_rows` lists their indexes. Add `"graph": "name"` to write into a named graph (404 if it does not exist). The body is limited by `GRAFEO_MAX_BODY_SIZE`.
 
 ```bash
 # Nodes: labels, rows (the key defaults to `id`, set `key` to change it)
@@ -487,7 +487,7 @@ All settings are available as CLI flags and environment variables (prefix `GRAFE
 | `GRAFEO_AUDIT_LOG_FILE` | `--audit-log-file` | _(stdout)_ | Audit log file, rotating at `--audit-max-size-mb` |
 | `GRAFEO_AUDIT_MAX_SIZE_MB` | `--audit-max-size-mb` | `100` | Rotate the audit log file past this size in MiB (0 = never) |
 | `GRAFEO_AUDIT_KEEP` | `--audit-keep` | `5` | Rotated audit log files to keep |
-| `GRAFEO_AUDIT_DATA_CHANGES` | `--audit-data-changes` | `false` | Also audit write statements that changed data |
+| `GRAFEO_AUDIT_DATA_CHANGES` | `--audit-data-changes` | `false` | Also audit write statements that changed data, SPARQL updates and graph store writes |
 | `GRAFEO_REPLICATION_MODE` | `--replication-mode` | `standalone` | `standalone`, `primary` or `replica` (builds with `replication`, such as full) |
 | `GRAFEO_PRIMARY_URL` | `--primary-url` | _(none)_ | A replica's primary, such as `http://primary:7474` |
 
