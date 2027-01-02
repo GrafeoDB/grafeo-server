@@ -11976,17 +11976,21 @@ async fn bolt_enforces_the_query_timeout() {
 async fn shacl_validation_takes_a_nested_path() {
     let base = spawn_server().await;
     let client = Client::new();
+    // Only the whole path leads from <urn:n> to <urn:o>.
+    let data = "<urn:n> <urn:q> <urn:m> . <urn:o> <urn:r> <urn:m> .";
     let shapes = "@prefix sh: <http://www.w3.org/ns/shacl#> . \
                   <urn:S> a sh:NodeShape ; sh:targetNode <urn:n> ; sh:property \
-                  [ sh:path ( <urn:q> [ sh:inversePath <urn:q> ] ) ; sh:minCount 1 ] .";
-    let put = client
-        .put(format!("{base}/db/default/graph-store?graph=urn:shapes"))
-        .header("content-type", "text/turtle")
-        .body(shapes)
-        .send()
-        .await
-        .unwrap();
-    assert!(put.status().is_success(), "{}", put.status());
+                  [ sh:path ( <urn:q> [ sh:inversePath <urn:r> ] ) ; sh:hasValue <urn:o> ] .";
+    for (graph, document) in [("default", data), ("graph=urn:shapes", shapes)] {
+        let put = client
+            .put(format!("{base}/db/default/graph-store?{graph}"))
+            .header("content-type", "text/turtle")
+            .body(document)
+            .send()
+            .await
+            .unwrap();
+        assert!(put.status().is_success(), "{}", put.status());
+    }
 
     let resp = client
         .post(format!("{base}/admin/default/validate/shacl"))
@@ -11996,5 +12000,5 @@ async fn shacl_validation_takes_a_nested_path() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     let report: Value = resp.json().await.unwrap();
-    assert_eq!(report["conforms"], false, "{report}");
+    assert_eq!(report["conforms"], true, "{report}");
 }

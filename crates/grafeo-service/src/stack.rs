@@ -88,16 +88,21 @@ fn levels(text: &str, language: Language) -> usize {
     bytes.iter().enumerate().map(level).sum::<usize>() + DEEP * text.matches('ſ').count()
 }
 
-/// Whether `text` may be a `CREATE PROCEDURE` statement, which keeps its body as text. A
-/// Cypher-style `CREATE (` is none.
+/// Whether `text` starts with `CREATE [OR REPLACE] PROCEDURE`, which keeps its body as text.
 fn creates_procedure(text: &str) -> bool {
-    let text = after_blank(text);
-    let Some((first, rest)) = text.split_at_checked(6) else {
-        return false;
-    };
-    first.eq_ignore_ascii_case("create")
-        && !after_blank(rest).starts_with('(')
-        && rest.to_ascii_lowercase().contains("procedure")
+    let mut rest = after_blank(text);
+    for word in ["create", "or", "replace"] {
+        match rest.split_at_checked(word.len()) {
+            Some((first, after)) if first.eq_ignore_ascii_case(word) => rest = after_blank(after),
+            _ if word == "create" => return false,
+            _ => {}
+        }
+    }
+    // The engine takes the word in quotes too, where it may have escapes.
+    rest.starts_with(['`', '"'])
+        || rest
+            .get(.."procedure".len())
+            .is_some_and(|word| word.eq_ignore_ascii_case("procedure"))
 }
 
 /// `text` from its first character that is neither white space nor in a GQL comment.
@@ -142,6 +147,8 @@ mod tests {
         for text in [
             "CREATE PROCEDURE p() { RETURN 1 }",
             " /* a */ // b\n-- c\n/*/ d */ create\u{3000}or /**/ replace `Procedure` p()",
+            "create/**/procedure p()",
+            r#"CREATE OR REPLACE "proc\u0065dure" p()"#,
         ] {
             assert!(creates_procedure(text), "{text}");
         }
@@ -152,6 +159,8 @@ mod tests {
             "MATCH (a) RETURN 'CREATE PROCEDURE'",
             "CREATE (:Step {name: 'procedure'})",
             "CREATE NODE TYPE t",
+            "CREATE GRAPH TYPE hospital { (Procedure {id INT64}) } // procedure",
+            "CREATE OR REPLACE",
         ] {
             assert!(!creates_procedure(text), "{text}");
         }
