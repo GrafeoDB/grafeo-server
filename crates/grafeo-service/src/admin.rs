@@ -711,7 +711,7 @@ impl AdminService {
 }
 
 /// Refuses a shapes graph with a path that refers to itself (`_:p sh:inversePath _:p`), which
-/// SHACL has no meaning for.
+/// SHACL has no meaning for. An IRI is a path of its own, so only a list may come back to one.
 // shortcut: checks paths only, drop this once the engine checks its shapes graph (grafeo 0.6.6).
 #[cfg(feature = "shacl")]
 fn refuse_path_within_itself(
@@ -724,7 +724,8 @@ fn refuse_path_within_itself(
         "PREFIX sh: <http://www.w3.org/ns/shacl#> \
          PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
          ASK {{ GRAPH <{}> {{ ?shape sh:path ?path . ?path ({parts})* ?part . \
-         ?part ({parts})+ ?part }} }}",
+         ?part ({parts})+ ?part \
+         FILTER(isBlank(?path) && (isBlank(?part) || EXISTS {{ ?part rdf:rest+ ?part }})) }} }}",
         grafeo_common::types::rdf::escape_iri(shapes_graph)
     );
     let answer = session
