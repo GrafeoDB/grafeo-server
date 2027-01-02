@@ -15,7 +15,7 @@ On grafeo 0.6.5, a correctness release: many queries that returned wrong rows, o
 - **grafeo 0.6.5**: names in subqueries and sort keys are checked, a null in a `MERGE` pattern is an error, and so is a `CAST` of text that gives no date, time or datetime. Over HTTP these answer 400 `bad_request`.
 - **An offset with seconds is written in full over HTTP**: `{"$time": "12:34:56+02:05:59"}`, where the seconds were left out, and a parameter in that form is the time. The same holds for `$zoned_datetime`.
 - **The graph store holds documents to the grammar of Turtle and N-Triples**: a statement without its final `.`, an `@prefix` without its `:` or `.`, an unknown escape such as `\x` and a language tag such as `@en--` were accepted and now answer 400, so an upload that worked on 0.6.4 can fail. For now, a Turtle statement that starts with a prefix whose name begins with `base` or `prefix`, such as `base:`, is refused too.
-- **The length of a statement has a limit**: one with more than 524,288 opening brackets (`(`, `[` and `{`), or a Cypher statement with more than 104,857 comparisons, answers 400 `bad_request` and can be split or take its values as parameters. The same holds for graph store documents and schema files, and a `CREATE PROCEDURE` may have 819 brackets.
+- **The length of a statement has a limit**: one with more than 524,288 opening brackets (`(`, `[` and `{`), or a Cypher statement with more than 104,857 comparisons, is refused (over HTTP with 400 `bad_request`) and can be split or take its values as parameters. The same holds for graph store documents and schema files, and a `CREATE PROCEDURE` may have 819 brackets.
 - **A SHACL path that refers to itself is refused**: the validation answers 400 `bad_request`.
 
 ### Fixed
@@ -25,7 +25,7 @@ On grafeo 0.6.5, a correctness release: many queries that returned wrong rows, o
 - **The `Location` of a graph that a `POST` made can be opened**: it started with `/api`, a path the server does not have.
 - **External access also holds for a stored procedure replaced while a statement runs**: without `--allow-external-access`, one that another session made to read or write files in the meantime is refused with `42501`, and the statement's writes are undone (grafeo 0.6.5).
 - **An offset with seconds keeps its instant over GWP**: GWP has whole minutes in an offset, so the seconds were dropped and `12:34:56+02:05:59` arrived 59 seconds off. They now go into the local time: `12:33:57+02:05`.
-- **A duration that GWP cannot hold is refused**: GWP counts days and time in 64-bit nanoseconds, so a result with more than 106,751 days arrived as another duration, often a negative one. The statement now fails with `22000` and names the column; what it wrote outside a transaction stays.
+- **A duration that GWP cannot hold is refused**: GWP counts days and time in 64-bit nanoseconds, so a result whose days and time together pass that limit (between 106,751 and 106,752 days) arrived as another duration, often a negative one. The statement now fails with `22000` and names the column; what it wrote outside a transaction stays.
 - **A GWP parameter that grafeo cannot represent is refused**: a `LocalDateTime` past the year 294247 reached the query as another moment, an unsigned integer past 2^63-1 as a negative number, and a zoned datetime, a node, an edge or a path inside a list or a record was left out without an error. The statement now fails with `22000` and names the parameter.
 
 ## [0.6.4] - 2026-12-21
