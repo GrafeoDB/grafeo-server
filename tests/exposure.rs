@@ -78,13 +78,7 @@ fn every_loopback_address_passes() {
 /// binding anything.
 #[test]
 fn the_binary_refuses_to_start_exposed_without_credentials() {
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_grafeo-server"));
-    for (key, _) in std::env::vars() {
-        if key.starts_with("GRAFEO_") {
-            cmd.env_remove(key);
-        }
-    }
-    let out = cmd
+    let out = server()
         .args(["--host", "0.0.0.0", "--port", "0", "--log-level", "error"])
         .output()
         .unwrap();
@@ -133,13 +127,7 @@ fn bolt_opens_next_to_http_only_when_asked() {
 #[test]
 fn read_only_without_a_database_refuses_to_start_cleanly() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_grafeo-server"));
-    for (key, _) in std::env::vars() {
-        if key.starts_with("GRAFEO_") {
-            cmd.env_remove(key);
-        }
-    }
-    let out = cmd
+    let out = server()
         .args([
             "--read-only",
             "--port",
@@ -189,13 +177,7 @@ fn in_process_parse_ignores_grafeo_env_vars() {
 /// `:` header would authenticate against the empty pair.
 #[test]
 fn empty_credentials_do_not_satisfy_the_exposure_check() {
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_grafeo-server"));
-    for (key, _) in std::env::vars() {
-        if key.starts_with("GRAFEO_") {
-            cmd.env_remove(key);
-        }
-    }
-    let out = cmd
+    let out = server()
         .args([
             "--host",
             "0.0.0.0",
@@ -249,6 +231,8 @@ fn server() -> std::process::Command {
             cmd.env_remove(key);
         }
     }
+    // Another test sets it for a moment, maybe after the loop.
+    cmd.env_remove("GRAFEO_HOST");
     cmd
 }
 
