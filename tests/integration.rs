@@ -3127,6 +3127,35 @@ async fn bolt_execute_query() {
 
 #[cfg(feature = "bolt")]
 #[tokio::test]
+async fn bolt_paths_keep_the_direction_of_their_relationships() {
+    let (_http, bolt_addr) = spawn_server_with_bolt().await;
+    let mut session = boltr::client::BoltSession::connect(bolt_addr)
+        .await
+        .unwrap();
+    let _ = session
+        .run("CREATE (:Stop {n: 1})-[:TO]->(:Stop {n: 2})<-[:TO]-(:Stop {n: 3})")
+        .await
+        .unwrap();
+    for (path, indices) in [
+        ("(:Stop {n: 1})-[:TO]->()<-[:TO]-()", vec![1, 1, -2, 2]),
+        ("(:Stop {n: 2})<-[:TO]-(:Stop {n: 1})", vec![-1, 1]),
+        ("(:Stop {n: 2})-[:TO]-(:Stop {n: 3})", vec![-1, 1]),
+    ] {
+        let result = session
+            .run(&format!("MATCH p = {path} RETURN p"))
+            .await
+            .unwrap();
+        let boltr::types::BoltValue::Path(found) = &result.records[0][0] else {
+            panic!("no path: {:?}", result.records);
+        };
+        assert_eq!(found.indices, indices, "{path}");
+    }
+
+    session.close().await.unwrap();
+}
+
+#[cfg(feature = "bolt")]
+#[tokio::test]
 async fn bolt_transaction_commit() {
     let (_http, bolt_addr) = spawn_server_with_bolt().await;
 
@@ -9346,6 +9375,36 @@ async fn upsert_nodes_creates_then_updates_by_key() {
     )
     .await;
     assert_eq!(body["rows"][0], json!(["Alix", "Paris"]));
+}
+
+#[tokio::test]
+async fn upserts_read_tagged_values_as_query_parameters_do() {
+    let base = spawn_server().await;
+    let client = Client::new();
+    let born = json!({"$date": "1970-05-05"});
+    let rows = json!([{"id": 1, "born": born, "days": [born], "plain": {"year": 1970}}]);
+    for (path, body) in [
+        ("nodes", json!({"labels": ["Person"], "rows": rows})),
+        (
+            "edges",
+            json!({"edge_type": "KNOWS", "rows": [{"id": 1, "src": 1, "dst": 1, "born": born}]}),
+        ),
+    ] {
+        let (status, body) =
+            post_json(&client, format!("{base}/db/default/upsert/{path}"), body).await;
+        assert_eq!((status, &body["created"]), (200, &json!(1)), "{body}");
+    }
+    let (_, body) = post_json(
+        &client,
+        format!("{base}/query"),
+        json!({
+            "query": "MATCH (p:Person)-[k:KNOWS]->() \
+                      RETURN p.born = $born, p.born.year, p.days[0] = $born, k.born = $born, p.plain.year",
+            "params": {"born": born}
+        }),
+    )
+    .await;
+    assert_eq!(body["rows"], json!([[true, 1970, true, true, 1970]]));
 }
 
 #[tokio::test]
