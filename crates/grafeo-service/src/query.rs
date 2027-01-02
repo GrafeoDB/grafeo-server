@@ -18,6 +18,7 @@ use crate::error::ServiceError;
 use crate::metrics::{Language, Metrics, determine_language};
 use crate::remote::{RemotePolicy, remote_session};
 use crate::session::{ManagedSession, SessionRegistry};
+use crate::stack::with_stack_for;
 use crate::types::BatchQuery;
 
 /// Centralized query execution service.
@@ -509,7 +510,7 @@ impl QueryService {
             if !session.identity().can_write() {
                 return Err(ServiceError::Forbidden("write access required".to_string()));
             }
-            let triples = read_triples(&text)?;
+            let triples = with_stack_for(&text, Language::Sparql, || read_triples(&text))?;
             let _turn = match time_left(deadline)? {
                 Some(left) => entry.graph_writes.try_lock_for(left),
                 None => Some(entry.graph_writes.lock()),
@@ -644,8 +645,20 @@ fn no_sparql() -> ServiceError {
 // Language dispatch
 // ---------------------------------------------------------------------------
 
-/// Dispatch a query to the appropriate engine method based on language.
+/// Dispatch a query to the appropriate engine method based on language, on
+/// the stack its text needs.
 fn dispatch_query(
+    session: &grafeo_engine::Session,
+    statement: &str,
+    language: Language,
+    params: Option<&HashMap<String, grafeo_common::Value>>,
+) -> Result<QueryResult, ServiceError> {
+    with_stack_for(statement, language, || {
+        run_statement(session, statement, language, params)
+    })
+}
+
+fn run_statement(
     session: &grafeo_engine::Session,
     statement: &str,
     language: Language,

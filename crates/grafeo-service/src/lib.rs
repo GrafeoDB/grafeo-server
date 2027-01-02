@@ -28,6 +28,7 @@ pub mod replication;
 pub mod schema;
 pub mod search;
 pub mod session;
+pub mod stack;
 pub mod stream;
 #[cfg(feature = "sync")]
 pub mod sync;

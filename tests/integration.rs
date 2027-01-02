@@ -11969,3 +11969,32 @@ async fn bolt_enforces_the_query_timeout() {
     );
     session.close().await.unwrap();
 }
+
+/// A validation over shapes with a nested path answers its report.
+#[cfg(feature = "shacl")]
+#[tokio::test]
+async fn shacl_validation_takes_a_nested_path() {
+    let base = spawn_server().await;
+    let client = Client::new();
+    let shapes = "@prefix sh: <http://www.w3.org/ns/shacl#> . \
+                  <urn:S> a sh:NodeShape ; sh:targetNode <urn:n> ; sh:property \
+                  [ sh:path ( <urn:q> [ sh:inversePath <urn:q> ] ) ; sh:minCount 1 ] .";
+    let put = client
+        .put(format!("{base}/db/default/graph-store?graph=urn:shapes"))
+        .header("content-type", "text/turtle")
+        .body(shapes)
+        .send()
+        .await
+        .unwrap();
+    assert!(put.status().is_success(), "{}", put.status());
+
+    let resp = client
+        .post(format!("{base}/admin/default/validate/shacl"))
+        .json(&json!({ "shapes_graph": "urn:shapes" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let report: Value = resp.json().await.unwrap();
+    assert_eq!(report["conforms"], false, "{report}");
+}
