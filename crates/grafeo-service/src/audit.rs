@@ -24,6 +24,8 @@ use std::sync::{Arc, mpsc};
 
 use serde::Serialize;
 
+use crate::metrics::Language;
+
 /// Audit log configuration (from `--audit*` flags / `GRAFEO_AUDIT*` env vars).
 #[derive(Debug, Clone)]
 pub struct AuditConfig {
@@ -112,6 +114,15 @@ impl AuditEvent {
         self.detail = Some(detail.into());
         self
     }
+}
+
+/// Whether a statement that succeeded changed data, as far as the audit log can tell: the engine's
+/// counters say so, or it is a SPARQL update, whose triples the engine doesn't count. An update is the
+/// SPARQL statement whose result has no columns (so a `SELECT *` without a variable is logged too).
+#[must_use]
+pub fn changed_data(result: &grafeo_engine::database::QueryResult, language: Language) -> bool {
+    result.counters.contains_updates()
+        || (matches!(language, Language::Sparql) && result.columns.is_empty())
 }
 
 /// An owned audit handle: the logger plus who is asking. Cheap to clone, and
@@ -246,7 +257,7 @@ impl AuditLogger {
         }
     }
 
-    /// Audits a write statement that changed data (`result.counters` says so).
+    /// Audits a write statement that changed data (see [`changed_data`]).
     pub fn data_change(
         &self,
         actor: Option<&str>,
@@ -258,7 +269,12 @@ impl AuditLogger {
         if !self.data_changes {
             return;
         }
-        let detail = format!("{} | counters: {counters:?}", truncate(statement, 500));
+        let statement = truncate(statement, 500);
+        let detail = if counters.contains_updates() {
+            format!("{statement} | counters: {counters:?}")
+        } else {
+            format!("{statement} | RDF: triples are not counted")
+        };
         self.log(
             AuditEvent::new("data_change")
                 .actor(actor)

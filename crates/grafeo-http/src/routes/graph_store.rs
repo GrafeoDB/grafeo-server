@@ -304,6 +304,7 @@ async fn write_document(
         state.effective_timeout(None),
         state.service().remote_policy(),
         Some(auth.identity()),
+        state.audit_ref("http", auth.actor()),
     )
     .await?;
     Ok(())
