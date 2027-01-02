@@ -93,14 +93,18 @@ pub fn grafeo_to_bolt(value: &grafeo_common::Value) -> BoltValue {
                 nodes.iter().map(value_to_bolt_node).collect();
             let bolt_rels: Vec<boltr::types::BoltUnboundRelationship> =
                 edges.iter().map(value_to_bolt_rel).collect();
-            // Build alternating indices: +1, -2, +3, -4, ...
-            // Positive index = forward traversal, negative = backward.
-            // For a simple linear path, all forward: 1, 1, 2, 2, 3, ...
-            let indices: Vec<i64> = (0..bolt_rels.len())
-                .flat_map(|i| {
-                    let rel_idx = (i + 1) as i64;
-                    let node_idx = (i + 1) as i64;
-                    [rel_idx, node_idx]
+            // For each step its relationship (from 1, negative when the path walks it from its
+            // end to its start) and the node it reaches (from 0): 1, 1, -2, 2, 3, 3, ...
+            let id = |value: Option<&Value>, key| match value {
+                Some(Value::Map(map)) => map.get(&PropertyKey::new(key)).and_then(Value::as_int64),
+                _ => None,
+            };
+            let indices: Vec<i64> = (edges.iter().enumerate())
+                .flat_map(|(i, edge)| {
+                    let step = (i + 1) as i64;
+                    let (from, source) = (id(nodes.get(i), "_id"), id(Some(edge), "_source"));
+                    let backwards = from.is_some() && source.is_some() && from != source;
+                    [if backwards { -step } else { step }, step]
                 })
                 .collect();
             BoltValue::Path(boltr::types::BoltPath {

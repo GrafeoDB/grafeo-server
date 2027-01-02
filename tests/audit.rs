@@ -101,11 +101,9 @@ async fn auth_failure_is_logged_with_source_ip() {
 
 /// A failed Bolt LOGON is recorded with the source IP too, as over HTTP
 /// (boltr 0.4 hands the validator the connection's peer address).
+/// Serves the state's databases over Bolt too.
 #[cfg(feature = "bolt")]
-#[tokio::test]
-async fn bolt_auth_failure_is_logged_with_source_ip() {
-    let (_base, audit_path, _dir, state) = spawn_audit(false).await;
-
+async fn spawn_bolt(state: &grafeo_server::AppState) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bolt_addr: SocketAddr = listener.local_addr().unwrap();
     drop(listener);
@@ -122,7 +120,15 @@ async fn bolt_auth_failure_is_logged_with_source_ip() {
             .unwrap();
     });
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    bolt_addr
+}
 
+#[cfg(feature = "bolt")]
+#[tokio::test]
+async fn bolt_auth_failure_is_logged_with_source_ip() {
+    let (_base, audit_path, _dir, state) = spawn_audit(false).await;
+
+    let bolt_addr = spawn_bolt(&state).await;
     let refused = boltr::client::BoltSession::connect_basic(bolt_addr, "mallory", "guess").await;
     assert!(refused.is_err(), "wrong credentials are refused");
 
@@ -422,4 +428,144 @@ async fn transaction_writes_are_audited_at_commit_not_at_rollback() {
         "the committed write is logged once: {lines:?}"
     );
     assert!(changes[0]["detail"].as_str().unwrap().contains("Committed"));
+}
+
+/// The details of the `data_change` events so far.
+#[cfg(feature = "sparql")]
+fn changes(path: &std::path::Path, state: &grafeo_server::AppState) -> Vec<String> {
+    audit_lines(path, state)
+        .iter()
+        .filter(|l| l["event"] == "data_change")
+        .map(|l| l["detail"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The engine counts no triples, so an update is known by its language and its empty result.
+#[cfg(feature = "sparql")]
+#[tokio::test]
+async fn sparql_updates_are_audited_and_queries_are_not() {
+    let (base, audit_path, _dir, state) = spawn_audit(true).await;
+    let client = Client::new();
+    let post = |path: &str, session: Option<&str>, body: Value| {
+        let mut request = client
+            .post(format!("{base}{path}"))
+            .bearer_auth(ROOT)
+            .json(&body);
+        if let Some(id) = session {
+            request = request.header("X-Session-Id", id);
+        }
+        async move {
+            let response = request.send().await.unwrap();
+            let status = response.status();
+            let text = response.text().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{text}");
+            serde_json::from_str::<Value>(&text).unwrap_or_default()
+        }
+    };
+    let insert = |name: &str| format!("INSERT DATA {{ <urn:{name}> <urn:knows> <urn:mia> }}");
+
+    post("/sparql", None, json!({"query": insert("alix")})).await;
+    for query in [
+        "SELECT ?s WHERE { ?s <urn:knows> ?o }",
+        "SELECT ?s WHERE { ?s <urn:hates> ?o }",
+        "ASK { ?s <urn:hates> ?o }",
+        "CONSTRUCT { ?s <urn:hates> ?o } WHERE { ?s <urn:hates> ?o }",
+    ] {
+        post("/sparql", None, json!({"query": query})).await;
+    }
+    let logged = changes(&audit_path, &state);
+    assert_eq!(logged.len(), 1, "only the update: {logged:?}");
+    assert!(logged[0].contains("urn:alix"), "{logged:?}");
+    assert!(
+        logged[0].ends_with("| RDF: triples are not counted"),
+        "{logged:?}"
+    );
+
+    post(
+        "/batch",
+        None,
+        json!({"queries": [
+            {"query": "MATCH (n) RETURN n"},
+            {"query": insert("gus"), "language": "sparql"},
+        ]}),
+    )
+    .await;
+    let logged = changes(&audit_path, &state);
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    assert!(logged[1].contains("urn:gus"), "{logged:?}");
+
+    for (end, name, expected) in [("rollback", "vincent", 2), ("commit", "jules", 3)] {
+        let begun = post("/tx/begin", None, json!({})).await;
+        let session = begun["session_id"].as_str().unwrap();
+        let update = json!({"query": insert(name), "language": "sparql"});
+        post("/tx/query", Some(session), update).await;
+        post(&format!("/tx/{end}"), Some(session), json!({})).await;
+        let logged = changes(&audit_path, &state);
+        assert_eq!(logged.len(), expected, "after the {end}: {logged:?}");
+    }
+}
+
+#[cfg(all(feature = "bolt", feature = "sparql"))]
+#[tokio::test]
+async fn sparql_updates_over_bolt_are_audited() {
+    use boltr::types::{BoltDict, BoltValue};
+
+    let (_base, audit_path, _dir, state) = spawn_audit(true).await;
+    let bolt_addr = spawn_bolt(&state).await;
+    let mut connection = boltr::client::BoltConnection::connect(bolt_addr)
+        .await
+        .unwrap();
+    connection.hello(BoltDict::new()).await.unwrap();
+    connection.logon("bearer", None, Some(ROOT)).await.unwrap();
+    for statement in [
+        "SELECT ?s WHERE { ?s ?p ?o }",
+        "INSERT DATA { <urn:alix> <urn:knows> <urn:mia> }",
+    ] {
+        let sparql = BoltDict::from([("language".into(), BoltValue::String("sparql".into()))]);
+        connection
+            .run(statement, std::collections::HashMap::new(), sparql)
+            .await
+            .unwrap();
+        connection.pull_all().await.unwrap();
+    }
+    let logged = changes(&audit_path, &state);
+    assert_eq!(logged.len(), 1, "only the update: {logged:?}");
+    assert!(logged[0].contains("urn:alix"), "{logged:?}");
+}
+
+#[cfg(feature = "sparql")]
+#[tokio::test]
+async fn graph_store_writes_are_audited() {
+    let (base, audit_path, _dir, state) = spawn_audit(true).await;
+    let client = Client::new();
+    let send = |method: reqwest::Method, body: &'static str| {
+        client
+            .request(
+                method,
+                format!("{base}/db/default/graph-store?graph=urn:team"),
+            )
+            .bearer_auth(ROOT)
+            .header("Content-Type", "application/n-triples")
+            .body(body)
+            .send()
+    };
+
+    let put = send(reqwest::Method::PUT, "<urn:alix> <urn:knows> <urn:mia> .").await;
+    assert!(put.unwrap().status().is_success());
+    let logged = changes(&audit_path, &state);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(
+        logged[0].contains("document of 1 triples into <urn:team>"),
+        "{logged:?}"
+    );
+
+    let refused = send(reqwest::Method::PUT, "<urn:alix> nonsense").await;
+    assert_eq!(refused.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(changes(&audit_path, &state).len(), 1, "a refused write");
+
+    let deleted = send(reqwest::Method::DELETE, "").await;
+    assert!(deleted.unwrap().status().is_success());
+    let logged = changes(&audit_path, &state);
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    assert!(logged[1].contains("urn:team"), "{logged:?}");
 }

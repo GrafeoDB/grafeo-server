@@ -11,6 +11,7 @@ use grafeo_engine::database::{EdgeUpsertOptions, GraphHandle, UpsertSummary};
 
 use crate::database::DatabaseManager;
 use crate::error::ServiceError;
+use crate::tagged::tagged_value;
 use crate::types::{UpsertEdgesRequest, UpsertNodesRequest, UpsertResponse};
 
 /// Upsert endpoints' service. Stateless.
@@ -136,7 +137,8 @@ fn rows_from_json(
 }
 
 /// Converts plain JSON (`42`, `"Alix"`, `[1, 2]`, `{"a": 1}`) to an engine
-/// value. Accepted: integers in `i64` range (`Int64`) and other finite
+/// value, and a tagged object (`{"$date": "2026-12-01"}`, see [`tagged_value`])
+/// to the value it stands for, as in a query parameter. Accepted: integers in `i64` range (`Int64`) and other finite
 /// numbers (`Float64`). Rejected: integers from `i64::MAX + 1` to `u64::MAX`,
 /// because rounding them to `Float64` would make distinct keys collide.
 /// Limitation: `serde_json` (without `arbitrary_precision`, which is not
@@ -167,12 +169,13 @@ fn json_to_value(json: serde_json::Value) -> Result<Value, String> {
                 .collect::<Result<Vec<_>, _>>()?
                 .into(),
         ),
-        serde_json::Value::Object(fields) => Value::Map(Arc::new(
-            fields
+        serde_json::Value::Object(fields) => {
+            let map = fields
                 .into_iter()
                 .map(|(key, value)| Ok((PropertyKey::new(key.as_str()), json_to_value(value)?)))
-                .collect::<Result<BTreeMap<_, _>, String>>()?,
-        )),
+                .collect::<Result<BTreeMap<_, _>, String>>()?;
+            tagged_value(&map).unwrap_or_else(|| Value::Map(Arc::new(map)))
+        }
     })
 }
 

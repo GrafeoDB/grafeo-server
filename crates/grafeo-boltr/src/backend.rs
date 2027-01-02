@@ -16,7 +16,9 @@ use parking_lot::Mutex;
 use uuid::Uuid;
 
 use grafeo_service::ServiceState;
+use grafeo_service::audit::changed_data;
 use grafeo_service::error::ServiceError;
+use grafeo_service::metrics::determine_language;
 use grafeo_service::query::{QueryService, run_with_timeout, time_left};
 
 use crate::encode::{convert_params, grafeo_to_bolt};
@@ -359,7 +361,7 @@ impl BoltBackend for GrafeoBackend {
         // the session until it ends.
         let timeout = self.state.effective_timeout(None);
         let deadline = timeout.map(|t| std::time::Instant::now() + t);
-        let result = run_with_timeout(timeout, move || {
+        let (result, changed) = run_with_timeout(timeout, move || {
             let mut session = session_arc.lock();
             let engine = session
                 .engine_session
@@ -371,7 +373,9 @@ impl BoltBackend for GrafeoBackend {
             } else {
                 Some(&params)
             };
-            QueryService::dispatch(engine, &statement, Some(&language), params_opt)
+            let result = QueryService::dispatch(engine, &statement, Some(&language), params_opt)?;
+            let changed = changed_data(&result, determine_language(Some(&language))?);
+            Ok((result, changed))
         })
         .await
         .map_err(|e| {
@@ -381,7 +385,7 @@ impl BoltBackend for GrafeoBackend {
             })
         })?;
 
-        if result.counters.contains_updates() {
+        if changed {
             let s = audit_session.lock();
             #[cfg(feature = "auth")]
             let actor = s.identity.as_ref().map(|i| i.user_id().to_string());

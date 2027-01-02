@@ -12,7 +12,7 @@ use grafeo_common::types::rdf::escape_iri;
 use grafeo_engine::auth::Identity;
 use grafeo_engine::database::QueryResult;
 
-use crate::audit::AuditRef;
+use crate::audit::{AuditRef, changed_data};
 use crate::database::DatabaseManager;
 use crate::error::ServiceError;
 use crate::metrics::{Language, Metrics, determine_language};
@@ -82,7 +82,7 @@ impl QueryService {
             session.set_query_timeout(time_left(deadline)?);
             let r = dispatch_query(&session, &stmt, lang, params.as_ref());
             if let (Some(audit), Ok(qr)) = (&audit, &r)
-                && qr.counters.contains_updates()
+                && changed_data(qr, lang)
             {
                 audit.logger.data_change(
                     audit.actor.as_deref(),
@@ -189,7 +189,7 @@ impl QueryService {
             }
             if collect
                 && let Ok(qr) = &r
-                && qr.counters.contains_updates()
+                && changed_data(qr, lang)
             {
                 if session.pending_writes.len() < crate::audit::MAX_PENDING_WRITES {
                     session
@@ -429,11 +429,11 @@ impl QueryService {
 
             let mut results: Vec<QueryResult> = Vec::with_capacity(queries.len());
 
-            for (idx, (item, lang)) in queries.iter().zip(batch_languages).enumerate() {
+            for (idx, (item, lang)) in queries.iter().zip(&batch_languages).enumerate() {
                 // Each statement gets what is left of the batch's timeout, so the engine stops at its deadline.
                 let result = time_left(deadline).and_then(|left| {
                     session.set_query_timeout(left);
-                    dispatch_query(&session, &item.statement, lang, item.params.as_ref())
+                    dispatch_query(&session, &item.statement, *lang, item.params.as_ref())
                 });
                 match result {
                     Ok(qr) => results.push(qr),
@@ -457,7 +457,7 @@ impl QueryService {
             // rolled-back batch is never logged.
             if let (Some(audit), Some(statements)) = (&audit, &audit_statements) {
                 for (idx, qr) in results.iter().enumerate() {
-                    if qr.counters.contains_updates() {
+                    if changed_data(qr, batch_languages[idx]) {
                         audit.logger.data_change(
                             audit.actor.as_deref(),
                             &audit_db,
@@ -488,7 +488,8 @@ impl QueryService {
     ///
     /// The document is read before the transaction starts, so one with an
     /// error changes nothing. A write that fails or passes its deadline is
-    /// rolled back whole. The writes into one database take turns.
+    /// rolled back whole. The writes into one database take turns. A write that
+    /// commits is audited, as a statement that changed data is.
     #[allow(clippy::too_many_arguments)]
     pub async fn write_graph(
         databases: &DatabaseManager,
@@ -500,8 +501,10 @@ impl QueryService {
         timeout: Option<Duration>,
         policy: RemotePolicy,
         identity: Option<Identity>,
+        audit: Option<AuditRef>,
     ) -> Result<(), ServiceError> {
         let entry = databases.get_available(db_name)?;
+        let audit_db = db_name.to_owned();
         let started = Instant::now();
         let deadline = timeout.map(|t| started + t);
         let result = run_with_timeout(timeout, move || {
@@ -511,6 +514,17 @@ impl QueryService {
                 return Err(ServiceError::Forbidden("write access required".to_string()));
             }
             let triples = with_stack_for(&text, Language::Sparql, || read_triples(&text))?;
+            let written = format!(
+                "document of {} triples into {}",
+                triples.len(),
+                graph
+                    .as_ref()
+                    .map_or_else(|| "the default graph".into(), |iri| format!("<{iri}>")),
+            );
+            let change = match &first {
+                Some(update) => format!("{update}; {written}"),
+                None => written,
+            };
             let _turn = match time_left(deadline)? {
                 Some(left) => entry.graph_writes.try_lock_for(left),
                 None => Some(entry.graph_writes.lock()),
@@ -531,7 +545,15 @@ impl QueryService {
                 let _ = session.rollback();
                 return Err(e);
             }
-            session.commit().map_err(ServiceError::from_engine)
+            session.commit().map_err(ServiceError::from_engine)?;
+            if let Some(audit) = &audit {
+                let (actor, transport) = (audit.actor.as_deref(), audit.transport);
+                let counters = grafeo_engine::database::WriteCounters::default();
+                audit
+                    .logger
+                    .data_change(actor, &audit_db, transport, &change, &counters);
+            }
+            Ok(())
         })
         .await;
 
@@ -1499,6 +1521,7 @@ mod tests {
                     ..RemotePolicy::default()
                 },
                 Some(Identity::new("mia", [role])),
+                None,
             )
         };
         use grafeo_engine::auth::Role;
@@ -1545,6 +1568,7 @@ mod tests {
                 "<http://example.org/p> <http://example.org/name> \"Mia\" .".to_string(),
                 timeout,
                 RemotePolicy::default(),
+                None,
                 None,
             ))
         };

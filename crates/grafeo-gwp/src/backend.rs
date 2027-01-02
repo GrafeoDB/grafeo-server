@@ -21,8 +21,9 @@ use uuid::Uuid;
 
 use grafeo_service::ServiceState;
 use grafeo_service::admin::AdminService;
+use grafeo_service::audit::changed_data;
 use grafeo_service::error::ServiceError;
-use grafeo_service::metrics::Language;
+use grafeo_service::metrics::{Language, determine_language};
 use grafeo_service::query::{QueryService, run_with_timeout, time_left};
 use grafeo_service::search::SearchService;
 use grafeo_service::session::roll_back_after_conflict;
@@ -543,7 +544,7 @@ impl GqlBackend for GrafeoBackend {
 
         let timeout = self.state.effective_timeout(None);
         let deadline = timeout.map(|t| std::time::Instant::now() + t);
-        let result = run_with_timeout(timeout, move || {
+        let (result, changed) = run_with_timeout(timeout, move || {
             let mut session = session_arc.lock();
             if session.rolled_back {
                 return Err(ServiceError::TransactionRolledBack);
@@ -579,7 +580,10 @@ impl GqlBackend for GrafeoBackend {
             if roll_back_after_conflict(&mut session.engine_session, &result) {
                 session.rolled_back = true;
             }
-            result
+            let result = result?;
+            let language = determine_language(session.language.as_deref())?;
+            let changed = changed_data(&result, language);
+            Ok((result, changed))
         })
         .await
         .map_err(|e| {
@@ -588,7 +592,7 @@ impl GqlBackend for GrafeoBackend {
             })
         })?;
 
-        if result.counters.contains_updates() {
+        if changed {
             let s = audit_session.lock();
             #[cfg(feature = "auth")]
             let actor = s.identity.as_ref().map(|i| i.user_id().to_string());

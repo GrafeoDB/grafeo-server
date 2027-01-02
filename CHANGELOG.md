@@ -2,6 +2,17 @@
 
 All notable changes to grafeo-server, the Grafeo graph database server (HTTP, GWP and Bolt).
 
+## [0.6.6] - Unreleased
+
+On grafeo 0.6.6.
+
+### Fixed
+
+- **SPARQL writes are in the audit log**: `--audit-data-changes` left out every SPARQL update and every graph store `PUT`, `POST` and `DELETE`, over all protocols. Each now has its line, without counts, as grafeo does not count triples; a SPARQL query that selects no variable (`SELECT *` over a pattern without one) gets a line too.
+- **Upserts read tagged values**: a row with `{"$date": "2026-12-01"}`, or another tag that query parameters have, stored a map without an error, so a filter on the date found nothing. It is now the date; rows stored as maps before stay maps until they are written again.
+- **A path over Bolt keeps the direction of its relationships**: one that the path walks from its end to its start arrived with its two nodes swapped. HTTP and GWP were right.
+- **The disk figure holds the database only**: `GET /admin/{db}/stats` and the GWP graph statistics also counted the copy that an upgrade or a restore keeps beside the database, so a database looked about twice as large after the upgrade to 0.6.4. They now give what `GET /db/{name}/stats` gives: the file and its WAL.
+
 ## [0.6.5] - 2027-01-02
 
 On grafeo 0.6.5, a correctness release: many queries that returned wrong rows, or changed the wrong data without an error, now give the right result or a clear error. A query that ran on 0.6.4 can therefore fail or return something else; see [Upgrading to 0.6](https://docs.grafeo.dev/get-started/upgrading/0.6/).
